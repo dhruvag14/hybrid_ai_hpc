@@ -1,0 +1,28 @@
+# build output
+build/
+*.o
+scripts/slhlb_sim
+scripts/test_zoltan_real
+scripts/test_zoltan_wrapper
+__pycache__/
+*.pyc
+
+# large or downloaded archives (raw cluster runs stay local; paper/data holds the extracted data)
+*.tar.gz
+*.tgz
+onnxruntime-linux-x64-*/
+
+# per-run output and learned state (recreated by every campaign)
+results/
+ai_models/experience*.csv
+ai_models/rl_updates.txt
+ai_models/calib_state.txt
+ai_models/select_state.txt*
+cluster_results_*/
+
+# LaTeX by-products
+paper/*.log
+paper/*.aux
+paper/*.out
+paper/*.synctex.gz
+publish_to_github.sh

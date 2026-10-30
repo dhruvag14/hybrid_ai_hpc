@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+cluster_hosts text eol=lf
+*.pdf binary
+*.onnx binary
+*.pth binary
