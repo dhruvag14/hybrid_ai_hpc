@@ -1,0 +1,115 @@
+#ifndef DOMAIN_H
+#define DOMAIN_H
+
+/*
+ * Block-structured AMR domain on the unit square, distributed over MPI ranks.
+ *
+ * The global domain [0,1]^2 is split into an M x M grid of blocks. Each block
+ * holds nf cell-centred fields at its own resolution n x n (n = base * 2^level,
+ * halved while the block is in approximate mode) plus one ghost layer.
+ * Neighbouring blocks exchange ghost cells every solver stage (halo exchange,
+ * non-blocking MPI between ranks, resampled between resolutions). Block
+ * ownership and resolution of every block are replicated on all ranks
+ * (domain_sync_tables) so any rank can address any neighbour.
+ */
+
+#include <mpi.h>
+
+#define MAX_LOCAL_BLOCKS 96
+#define MAX_FIELDS       3
+
+enum Workload { WORKLOAD_HEAT, WORKLOAD_NAVIER };
+
+typedef struct {
+    int    active;
+    int    id, bx, by;        /* global block id = by*M + bx            */
+    int    level;             /* requested refinement level (0..LMAX)   */
+    int    approx;            /* 1: computed one level coarser          */
+    int    n;                 /* current cells per side                 */
+    int    nf;                /* fields: heat 1 (T), navier 3 (u,v,p)   */
+    int    locked_until;      /* no re-migration before this step       */
+    double cost_ema;          /* measured compute seconds per step      */
+    double *f;                /* nf * (n+2)^2, field-major, row-major   */
+    double *shadow;           /* full-resolution shadow (error sampling)*/
+    int    shadow_n;
+    int    err_measured;      /* approx block: shadow error sampled yet */
+    double err_last;          /* latest measured approximation error    */
+    double err_acc;           /* error accumulated while coarse (D-046)  */
+    double cost_var;          /* EMA variance of the measured step time  */
+    int    approx_ban_until;  /* error limit hit: no approx before this */
+    double *fine0;            /* fine data saved when approximated (D-038) */
+    int    fine0_n;
+} Block;
+
+typedef struct {
+    int M;                    /* blocks per side                         */
+    int nb;                   /* M*M                                      */
+    int base_n;               /* cells per side at level 0               */
+    int lmax;                 /* maximum refinement level                */
+    enum Workload workload;
+    int nf;
+    int rank, size;
+    int *owner;               /* [nb] owning rank                        */
+    int *res;                 /* [nb] current n of each block            */
+} Domain;
+
+/* Field access: field k, cell (i,j), i = x index, j = y index, 0..n+1 */
+#define FSTRIDE(n) ((n) + 2)
+#define FAT(b, k, i, j) ((b)->f[(size_t)(k) * FSTRIDE((b)->n) * FSTRIDE((b)->n) + (size_t)(j) * FSTRIDE((b)->n) + (i)])
+
+static inline double block_h(const Domain *d) { return 1.0 / d->M; }
+static inline double cell_dx(const Domain *d, int n) { return 1.0 / ((double)d->M * n); }
+static inline int block_req_n(const Domain *d, const Block *b) { return d->base_n << b->level; }
+
+int  domain_init(Domain *d, int M, int base_n, int lmax, enum Workload w, int rank, int size);
+void domain_free(Domain *d);
+/* Hilbert-curve partition of the block grid; fills local blocks of this rank. */
+int  domain_create_blocks(Domain *d, Block *blocks, int max_blocks);
+void block_free(Block *b);
+int  block_alloc(Block *b, int n, int nf);
+/* Change resolution: prolong (conservative linear, minmod slopes; ghosts
+   must be current) or restrict (average). Both conserve block averages. */
+int  block_resize(Block *b, int new_n);
+/* Prolong the interior of one n x n field (stride n+2, ghosts read) by r into
+   dst (stride n*r+2). linear = 0: piecewise constant; 1: conservative linear
+   with minmod slopes (children average exactly to the parent). */
+void prolong_field(const double *src, int n, double *dst, int r, int linear);
+/* Apply the requested level and approx flag to the block's data. */
+int  block_apply_resolution(const Domain *d, Block *b);
+int  block_hilbert_key(const Domain *d, const Block *b);
+/* Replicate owner and resolution of every block (one MPI_Allreduce). If
+   flag is not NULL, *flag is max-reduced in the same call (D-050). */
+void domain_sync_tables(Domain *d, const Block *blocks, int max_blocks, int *flag);
+/* Halo exchange of the first nfx fields of every local block, then the
+   physical boundary conditions. stage selects a distinct MPI tag range.
+   Returns the bytes this rank sent to other ranks. */
+double domain_exchange(Domain *d, Block *blocks, int max_blocks, int nfx, int stage);
+
+/* Split halo exchange (D-050). begin posts one aggregated message per
+   neighbour rank (all faces towards that rank, ordered by the receiving
+   block's id and face on both sides) and copies same-rank faces; the caller
+   may compute cells that need no ghost values; end waits, fills the ghosts
+   and applies the physical boundary conditions. g_halo_aggregate = 0 posts
+   one message per face instead (pre-D-050 behaviour, for comparison). */
+typedef struct {
+    int nreq, nseg, nfx;
+    MPI_Request *req;
+    double **buf;                 /* send and receive buffers               */
+    int *seg_li, *seg_face, *seg_len;
+    double **seg_dst;             /* receive position of each segment       */
+} HaloExchange;
+extern int g_halo_aggregate;
+extern long g_halo_messages;
+double domain_exchange_begin(Domain *d, Block *blocks, int max_blocks, int nfx, int stage, HaloExchange *hx);
+void   domain_exchange_end(Domain *d, Block *blocks, int max_blocks, HaloExchange *hx);
+/* Drive MPI progress of a posted exchange (MPI_Testall); call between blocks
+   while computing interiors: messages above the eager limit only advance
+   inside MPI calls. */
+void   domain_exchange_progress(HaloExchange *hx);
+/* Fill physical-wall ghosts (heat: zero flux; navier: no-slip, lid u=1). */
+void domain_apply_bc(const Domain *d, Block *b, int nfx);
+/* Bytes moved when this block migrates. */
+double block_payload_bytes(const Block *b);
+int  local_index_of(const Block *blocks, int max_blocks, int id);
+
+#endif

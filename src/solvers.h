@@ -1,0 +1,83 @@
+#ifndef SOLVERS_H
+#define SOLVERS_H
+
+/*
+ * PDE solvers on the block domain (all cell-centred, 5-point stencils, one
+ * ghost layer filled by domain_exchange):
+ *
+ *  Heat:   dT/dt = kappa * lap(T)                   explicit FTCS
+ *  Navier: lid-driven cavity, Re = 1/nu = 100, artificial compressibility
+ *          (Chorin 1967):
+ *            du/dt + (u.grad)u = -grad p + nu lap u
+ *            dp/dt + c^2 div u = eps_p lap p      (eps_p: pressure smoothing
+ *                                                  against odd-even decoupling)
+ *          forward-backward stepping: velocity first, halo exchange of (u,v),
+ *          then pressure from the new velocity. At steady state div u -> 0 and
+ *          the solution is the incompressible one (validated against
+ *          Ghia, Ghia & Shin 1982, see --validate ghia).
+ */
+
+#include "domain.h"
+
+#define HEAT_KAPPA        1.0
+#define NS_NU             0.01     /* Re = U L / nu = 100 */
+#define NS_C              3.0      /* artificial sound speed */
+#define NS_EPS_FACTOR     0.5      /* eps_p = factor * c * dx */
+
+typedef struct {
+    double residual_sum;   /* navier: sum |du|+|dv| over updated cells */
+    double cells;          /* cell updates performed                  */
+} SolverStats;
+
+/* Global time step for the finest resolution present (n_max cells/block). */
+double solver_dt(const Domain *d, int n_max);
+
+void heat_update(const Domain *d, Block *b, double dt, SolverStats *st);
+void ns_velocity_update(const Domain *d, Block *b, double dt, SolverStats *st);
+void ns_pressure_update(const Domain *d, Block *b, double dt, SolverStats *st);
+
+/* Split updates for communication/computation overlap (D-050): call with
+   PART_INTERIOR while the halo exchange is in flight (no ghost reads), then
+   PART_RING after it completes (writes the result back); PART_ALL = both.
+   out must hold solver_scratch(b) doubles and stay the same between parts. */
+enum { PART_ALL = 0, PART_INTERIOR = 1, PART_RING = 2 };
+size_t solver_scratch(const Block *b);
+void   heat_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
+void   ns_velocity_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
+void   ns_pressure_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
+
+/* Initial condition of the scenario (independent of the decomposition). */
+void solver_init_block(const Domain *d, Block *b);
+/* Perturbation event: heat blob / divergence-free vortex at block centre. */
+void solver_inject_event(const Domain *d, Block *b);
+/* Undivided-difference refinement indicator over the interior. */
+double solver_indicator(const Domain *d, const Block *b);
+double solver_refine_threshold(const Domain *d);
+
+/* Diagnostics over the interior (ghosts must be current). */
+double heat_total(const Domain *d, const Block *b);            /* integral of T */
+void   ns_divergence(const Domain *d, const Block *b, double *sum_abs, double *cells);
+
+/* Shadow starting state (D-038). Ghosts always come from the coarse ghosts.
+   INJECT: coarse prolonged piecewise constant (v6 before D-038; overstates the
+           error: the fine stencil sees 2x2 steps the coarse one does not).
+   LINEAR: conservative linear prolongation (periodic samples).
+   FINE0 : the block's real fine data saved when it was coarsened (exact
+           reference for the first step; falls back to LINEAR if absent). */
+enum { SHADOW_INJECT = 0, SHADOW_LINEAR = 1, SHADOW_FINE0 = 2 };
+
+/* Shadow (full-resolution) step for approximate blocks: build a 2x-finer copy
+   of b including ghosts; after both have stepped, block_shadow_error returns
+   ||R(fine) - coarse|| / ||R(fine)|| over the interior (1-cell rim excluded),
+   using the first nfc fields. */
+int    block_make_shadow(Block *b, int mode);   /* SHADOW_* below */
+/* Error floor (D-038): the reference norm is at least ERR_FLOOR_FRAC x the
+   problem's characteristic scale per cell (Navier: lid speed 1; heat: global
+   RMS of T at t = 0), so blocks with (almost) no signal do not give huge
+   relative errors from rounding noise. */
+#define ERR_FLOOR_FRAC 0.01
+void   solver_set_error_scale(double scale);
+extern double g_shadow_last_num, g_shadow_last_den;   /* last sample (debug) */
+double block_shadow_error(Block *b, int nfc);
+
+#endif

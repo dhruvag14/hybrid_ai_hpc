@@ -1,0 +1,389 @@
+/**
+ * domain.c — block-structured AMR domain, Hilbert partition, halo exchange.
+ * See domain.h for the data layout.
+ */
+#include "domain.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <string.h>
+
+enum { FACE_W = 0, FACE_E = 1, FACE_S = 2, FACE_N = 3 };
+static const int OPPOSITE[4] = {FACE_E, FACE_W, FACE_N, FACE_S};
+
+/* ---------------------------------------------------------------- Hilbert */
+static void hrot(int n, int *x, int *y, int rx, int ry) {
+    if (ry == 0) {
+        if (rx == 1) { *x = n - 1 - *x; *y = n - 1 - *y; }
+        int t = *x; *x = *y; *y = t;
+    }
+}
+static int xy2h(int n, int x, int y) {
+    int d = 0;
+    for (int s = n / 2; s > 0; s /= 2) {
+        int rx = (x & s) > 0, ry = (y & s) > 0;
+        d += s * s * ((3 * rx) ^ ry);
+        hrot(s, &x, &y, rx, ry);
+    }
+    return d;
+}
+static int pow2_at_least(int m) { int p = 1; while (p < m) p <<= 1; return p; }
+
+int block_hilbert_key(const Domain *d, const Block *b) {
+    return xy2h(pow2_at_least(d->M), b->bx, b->by);
+}
+
+/* ------------------------------------------------------------- lifecycle */
+int domain_init(Domain *d, int M, int base_n, int lmax, enum Workload w, int rank, int size) {
+    memset(d, 0, sizeof(*d));
+    d->M = M; d->nb = M * M; d->base_n = base_n; d->lmax = lmax;
+    d->workload = w; d->nf = (w == WORKLOAD_NAVIER) ? 3 : 1;
+    d->rank = rank; d->size = size;
+    d->owner = calloc((size_t)d->nb, sizeof(int));
+    d->res = calloc((size_t)d->nb, sizeof(int));
+    return (d->owner && d->res) ? 0 : -1;
+}
+
+void domain_free(Domain *d) {
+    free(d->owner); free(d->res);
+    d->owner = d->res = NULL;
+}
+
+int block_alloc(Block *b, int n, int nf) {
+    size_t cells = (size_t)nf * FSTRIDE(n) * FSTRIDE(n);
+    double *f = calloc(cells, sizeof(double));
+    if (!f) return -1;
+    free(b->f);
+    b->f = f; b->n = n; b->nf = nf;
+    return 0;
+}
+
+void block_free(Block *b) {
+    free(b->f); free(b->shadow); free(b->fine0);
+    b->f = b->shadow = b->fine0 = NULL;
+    b->active = 0;
+}
+
+typedef struct { int key, id; } KeyId;
+static int cmp_key(const void *a, const void *b) {
+    return ((const KeyId *)a)->key - ((const KeyId *)b)->key;
+}
+
+int domain_create_blocks(Domain *d, Block *blocks, int max_blocks) {
+    KeyId *order = malloc((size_t)d->nb * sizeof(KeyId));
+    if (!order) return -1;
+    int P = pow2_at_least(d->M);
+    for (int id = 0; id < d->nb; id++) {
+        order[id].id = id;
+        order[id].key = xy2h(P, id % d->M, id / d->M);
+    }
+    qsort(order, (size_t)d->nb, sizeof(KeyId), cmp_key);
+    /* Contiguous Hilbert chunks: rank r owns positions [r*nb/size, (r+1)*nb/size). */
+    int lo = (int)((long)d->rank * d->nb / d->size);
+    int hi = (int)((long)(d->rank + 1) * d->nb / d->size);
+    int k = 0;
+    for (int p = lo; p < hi; p++) {
+        if (k >= max_blocks) { free(order); return -2; }
+        Block *b = &blocks[k++];
+        memset(b, 0, sizeof(*b));
+        b->id = order[p].id; b->bx = b->id % d->M; b->by = b->id / d->M;
+        b->level = 0; b->approx = 0; b->locked_until = -1;
+        if (block_alloc(b, d->base_n, d->nf) != 0) { free(order); return -3; }
+        b->active = 1;
+    }
+    free(order);
+    return k;
+}
+
+int local_index_of(const Block *blocks, int max_blocks, int id) {
+    for (int i = 0; i < max_blocks; i++)
+        if (blocks[i].active && blocks[i].id == id) return i;
+    return -1;
+}
+
+/* ------------------------------------------------------------ resolution */
+static double minmod(double a, double b) {
+    if (a * b <= 0.0) return 0.0;
+    return fabs(a) < fabs(b) ? a : b;
+}
+
+void prolong_field(const double *src, int n, double *dst, int r, int linear) {
+    int nn = n * r, sc = FSTRIDE(n), sf = FSTRIDE(nn);
+    for (int J = 1; J <= n; J++)
+        for (int I = 1; I <= n; I++) {
+            double c = src[(size_t)J * sc + I], sx = 0.0, sy = 0.0;
+            if (linear) {
+                sx = minmod(c - src[(size_t)J * sc + I - 1], src[(size_t)J * sc + I + 1] - c);
+                sy = minmod(c - src[(size_t)(J - 1) * sc + I], src[(size_t)(J + 1) * sc + I] - c);
+            }
+            for (int q = 0; q < r; q++)
+                for (int p = 0; p < r; p++) {
+                    double ox = (p + 0.5) / r - 0.5, oy = (q + 0.5) / r - 0.5;   /* mean 0 */
+                    dst[(size_t)((J - 1) * r + q + 1) * sf + (I - 1) * r + p + 1] = c + sx * ox + sy * oy;
+                }
+        }
+}
+
+int block_resize(Block *b, int new_n) {
+    int n = b->n;
+    if (new_n == n) return 0;
+    size_t cells = (size_t)b->nf * FSTRIDE(new_n) * FSTRIDE(new_n);
+    double *g = calloc(cells, sizeof(double));
+    if (!g) return -1;
+    size_t so = (size_t)FSTRIDE(n) * FSTRIDE(n), sn = (size_t)FSTRIDE(new_n) * FSTRIDE(new_n);
+    for (int k = 0; k < b->nf; k++) {
+        const double *src = b->f + k * so;
+        double *dst = g + k * sn;
+        if (new_n > n) {                       /* prolong: conservative linear (D-038) */
+            prolong_field(src, n, dst, new_n / n, 1);
+        } else {                               /* restrict: cell average     */
+            int r = n / new_n;
+            double inv = 1.0 / (r * r);
+            for (int j = 1; j <= new_n; j++)
+                for (int i = 1; i <= new_n; i++) {
+                    double s = 0.0;
+                    for (int jj = 0; jj < r; jj++)
+                        for (int ii = 0; ii < r; ii++)
+                            s += src[(size_t)((j - 1) * r + jj + 1) * FSTRIDE(n) + (i - 1) * r + ii + 1];
+                    dst[(size_t)j * FSTRIDE(new_n) + i] = s * inv;
+                }
+        }
+    }
+    free(b->f);
+    b->f = g; b->n = new_n;
+    return 0;
+}
+
+int block_apply_resolution(const Domain *d, Block *b) {
+    int target = block_req_n(d, b);
+    if (b->approx) target /= 2;
+    if (target < 4) target = 4;
+    return block_resize(b, target);
+}
+
+double block_payload_bytes(const Block *b) {
+    return (double)b->nf * b->n * b->n * sizeof(double);
+}
+
+/* ---------------------------------------------------------------- tables */
+void domain_sync_tables(Domain *d, const Block *blocks, int max_blocks, int *flag) {
+    int *tmp = calloc((size_t)2 * d->nb + 1, sizeof(int));
+    int *out = calloc((size_t)2 * d->nb + 1, sizeof(int));
+    for (int i = 0; i < max_blocks; i++) {
+        if (!blocks[i].active) continue;
+        tmp[blocks[i].id] = d->rank + 1;
+        tmp[d->nb + blocks[i].id] = blocks[i].n;
+    }
+    tmp[2 * d->nb] = flag ? *flag : 0;
+    MPI_Allreduce(tmp, out, 2 * d->nb + 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (flag) *flag = out[2 * d->nb];
+    for (int id = 0; id < d->nb; id++) {
+        d->owner[id] = out[id] - 1;
+        d->res[id] = out[d->nb + id];
+    }
+    free(tmp); free(out);
+}
+
+/* ---------------------------------------------------------- halo exchange */
+static int neighbour_id(const Domain *d, const Block *b, int face) {
+    int x = b->bx, y = b->by;
+    switch (face) {
+        case FACE_W: x--; break;
+        case FACE_E: x++; break;
+        case FACE_S: y--; break;
+        default:     y++; break;
+    }
+    if (x < 0 || y < 0 || x >= d->M || y >= d->M) return -1;  /* physical wall */
+    return y * d->M + x;
+}
+
+/* Interior cells adjacent to `face`, field k, resampled to n_out values. */
+static void get_edge(const Block *b, int face, int k, double *out, int n_out) {
+    int n = b->n;
+    double line[4096];
+    double *v = (n <= 4096) ? line : malloc((size_t)n * sizeof(double));
+    for (int t = 1; t <= n; t++) {
+        switch (face) {
+            case FACE_W: v[t - 1] = FAT(b, k, 1, t); break;
+            case FACE_E: v[t - 1] = FAT(b, k, n, t); break;
+            case FACE_S: v[t - 1] = FAT(b, k, t, 1); break;
+            default:     v[t - 1] = FAT(b, k, t, n); break;
+        }
+    }
+    if (n_out == n) {
+        memcpy(out, v, (size_t)n * sizeof(double));
+    } else if (n_out < n) {                    /* coarser receiver: average */
+        int r = n / n_out;
+        for (int t = 0; t < n_out; t++) {
+            double s = 0.0;
+            for (int q = 0; q < r; q++) s += v[t * r + q];
+            out[t] = s / r;
+        }
+    } else {                                   /* finer receiver: replicate */
+        int r = n_out / n;
+        for (int t = 0; t < n_out; t++) out[t] = v[t / r];
+    }
+    if (v != line) free(v);
+}
+
+static void set_ghost(Block *b, int face, int k, const double *in) {
+    int n = b->n;
+    for (int t = 1; t <= n; t++) {
+        switch (face) {
+            case FACE_W: FAT(b, k, 0, t) = in[t - 1]; break;
+            case FACE_E: FAT(b, k, n + 1, t) = in[t - 1]; break;
+            case FACE_S: FAT(b, k, t, 0) = in[t - 1]; break;
+            default:     FAT(b, k, t, n + 1) = in[t - 1]; break;
+        }
+    }
+}
+
+void domain_apply_bc(const Domain *d, Block *b, int nfx) {
+    int n = b->n;
+    for (int face = 0; face < 4; face++) {
+        if (neighbour_id(d, b, face) >= 0) continue;
+        for (int k = 0; k < nfx && k < b->nf; k++) {
+            /* Heat: zero flux (ghost = interior). Navier: no-slip walls
+               (velocity ghost = -interior), moving lid on the north wall
+               (u ghost = 2*1 - interior), zero normal pressure gradient. */
+            double sign = 1.0, wall = 0.0;
+            if (d->workload == WORKLOAD_NAVIER && k < 2) {
+                sign = -1.0;
+                if (face == FACE_N && k == 0) wall = 2.0;   /* 2 * U_lid, U_lid = 1 */
+            }
+            for (int t = 1; t <= n; t++) {
+                switch (face) {
+                    case FACE_W: FAT(b, k, 0, t) = wall + sign * FAT(b, k, 1, t); break;
+                    case FACE_E: FAT(b, k, n + 1, t) = wall + sign * FAT(b, k, n, t); break;
+                    case FACE_S: FAT(b, k, t, 0) = wall + sign * FAT(b, k, t, 1); break;
+                    default:     FAT(b, k, t, n + 1) = wall + sign * FAT(b, k, t, n); break;
+                }
+            }
+        }
+    }
+}
+
+int g_halo_aggregate = 1;
+long g_halo_messages = 0;               /* halo messages sent by this rank */
+
+typedef struct { int peer, key, li, face, len; } Seg;
+
+static int cmp_seg(const void *a, const void *b) {
+    const Seg *x = a, *y = b;
+    if (x->peer != y->peer) return x->peer < y->peer ? -1 : 1;
+    return (x->key > y->key) - (x->key < y->key);
+}
+
+double domain_exchange_begin(Domain *d, Block *blocks, int max_blocks, int nfx, int stage, HaloExchange *hx) {
+    double sent = 0.0;
+    int cap = 4 * max_blocks;
+    Seg *snd = malloc((size_t)cap * sizeof(Seg)), *rcv = malloc((size_t)cap * sizeof(Seg));
+    int ns = 0, nr = 0;
+    /* Faces whose neighbour lives on another rank. The send segment for face f
+       of block b is keyed by the RECEIVING side (neighbour id, opposite face),
+       so sender and receiver order the segments identically. */
+    for (int i = 0; i < max_blocks; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        for (int face = 0; face < 4; face++) {
+            int nid = neighbour_id(d, b, face);
+            if (nid < 0 || d->owner[nid] == d->rank) continue;
+            int peer = d->owner[nid];
+            snd[ns++] = (Seg){peer, nid * 4 + OPPOSITE[face], i, face, nfx * d->res[nid]};
+            rcv[nr++] = (Seg){peer, b->id * 4 + face, i, face, nfx * b->n};
+        }
+    }
+    qsort(snd, ns, sizeof(Seg), cmp_seg);
+    qsort(rcv, nr, sizeof(Seg), cmp_seg);
+    memset(hx, 0, sizeof(*hx));
+    hx->nfx = nfx;
+    hx->req = malloc((size_t)(2 * cap + 2) * sizeof(MPI_Request));
+    hx->buf = calloc((size_t)(2 * cap + 2), sizeof(double *));
+    hx->seg_li = malloc((size_t)(nr + 1) * sizeof(int));
+    hx->seg_face = malloc((size_t)(nr + 1) * sizeof(int));
+    hx->seg_len = malloc((size_t)(nr + 1) * sizeof(int));
+    hx->seg_dst = malloc((size_t)(nr + 1) * sizeof(double *));
+    hx->nseg = nr;
+    const int tag_base = stage * 8192;
+
+    /* Receives: one per peer (aggregated) or one per face. */
+    for (int a = 0; a < nr;) {
+        int z = a, total = 0;
+        if (g_halo_aggregate) { while (z < nr && rcv[z].peer == rcv[a].peer) total += rcv[z++].len; }
+        else total = rcv[z++].len;
+        double *r = malloc((size_t)total * sizeof(double));
+        int tag = g_halo_aggregate ? tag_base : tag_base + 1 + rcv[a].key;
+        MPI_Irecv(r, total, MPI_DOUBLE, rcv[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+        hx->buf[hx->nreq++] = r;
+        int off = 0;
+        for (int q = a; q < z; q++) {
+            hx->seg_li[q] = rcv[q].li; hx->seg_face[q] = rcv[q].face; hx->seg_len[q] = rcv[q].len;
+            hx->seg_dst[q] = r + off; off += rcv[q].len;
+        }
+        a = z;
+    }
+    /* Sends, packed in the receiver's order. */
+    for (int a = 0; a < ns;) {
+        int z = a, total = 0;
+        if (g_halo_aggregate) { while (z < ns && snd[z].peer == snd[a].peer) total += snd[z++].len; }
+        else total = snd[z++].len;
+        double *s = malloc((size_t)total * sizeof(double));
+        int off = 0;
+        for (int q = a; q < z; q++) {
+            int nn = snd[q].len / nfx;
+            for (int k = 0; k < nfx; k++) get_edge(&blocks[snd[q].li], snd[q].face, k, s + off + (size_t)k * nn, nn);
+            off += snd[q].len;
+        }
+        int tag = g_halo_aggregate ? tag_base : tag_base + 1 + snd[a].key;
+        MPI_Isend(s, total, MPI_DOUBLE, snd[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+        g_halo_messages++;
+        hx->buf[hx->nreq++] = s;
+        sent += (double)total * sizeof(double);
+        a = z;
+    }
+    free(snd); free(rcv);
+
+    /* Same-rank neighbours: copy directly while messages are in flight. */
+    for (int i = 0; i < max_blocks; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        for (int face = 0; face < 4; face++) {
+            int nid = neighbour_id(d, b, face);
+            if (nid < 0 || d->owner[nid] != d->rank) continue;
+            int li = local_index_of(blocks, max_blocks, nid);
+            if (li < 0) continue;
+            double *tmp = malloc((size_t)b->n * sizeof(double));
+            for (int k = 0; k < nfx; k++) {
+                get_edge(&blocks[li], OPPOSITE[face], k, tmp, b->n);
+                set_ghost(b, face, k, tmp);
+            }
+            free(tmp);
+        }
+    }
+    return sent;
+}
+
+void domain_exchange_progress(HaloExchange *hx) {
+    int done = 0;
+    if (hx->nreq > 0) MPI_Testall(hx->nreq, hx->req, &done, MPI_STATUSES_IGNORE);
+}
+
+void domain_exchange_end(Domain *d, Block *blocks, int max_blocks, HaloExchange *hx) {
+    MPI_Waitall(hx->nreq, hx->req, MPI_STATUSES_IGNORE);
+    for (int q = 0; q < hx->nseg; q++) {
+        Block *b = &blocks[hx->seg_li[q]];
+        for (int k = 0; k < hx->nfx; k++) set_ghost(b, hx->seg_face[q], k, hx->seg_dst[q] + (size_t)k * b->n);
+    }
+    for (int i = 0; i < max_blocks; i++) if (blocks[i].active) domain_apply_bc(d, &blocks[i], hx->nfx);
+    for (int q = 0; q < hx->nreq; q++) free(hx->buf[q]);
+    free(hx->req); free(hx->buf); free(hx->seg_li); free(hx->seg_face); free(hx->seg_len); free(hx->seg_dst);
+    memset(hx, 0, sizeof(*hx));
+}
+
+double domain_exchange(Domain *d, Block *blocks, int max_blocks, int nfx, int stage) {
+    HaloExchange hx;
+    double sent = domain_exchange_begin(d, blocks, max_blocks, nfx, stage, &hx);
+    domain_exchange_end(d, blocks, max_blocks, &hx);
+    return sent;
+}
