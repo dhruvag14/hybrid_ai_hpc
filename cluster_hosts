@@ -1,0 +1,26 @@
+# ==============================================================================
+# SL-HLB High-Performance Computing Cluster Hostfile (Open MPI format)
+# ==============================================================================
+# Single source of truth for the cluster: every script reads this file.
+# Line 1 MUST be the master node (MPI rank 0, online RL trainer, results).
+#
+# Addresses: a PRIVATE cluster subnet (192.168.250.0/24) on each node's
+# virtual card cl0, a macvlan on eno1 (see README "Fixed cluster addresses").
+# The nodes' 172.1.46.x addresses come from the college DHCP server through
+# the D-Link (used as a plain switch) and change without warning, so MPI must
+# not use them. MPI is pinned to the card holding this subnet (cluster_env.sh).
+#
+# slots = MPI ranks allowed per node. The nodes are 12th Gen Intel Core
+# i9-12900 (lscpu, 2026-10-22): 8 P-cores with Hyper-Threading + 8 E-cores
+# = 16 cores / 24 hardware threads. slots=24 uses every hardware thread.
+# Use slots=16 for one rank per physical core when timing matters most.
+# ==============================================================================
+
+# Node 1 (Master / Coordinator): Intel Core i9-12900 (8P+8E, 24T), D-Link LAN 2
+192.168.250.1 slots=24
+
+# Node 2 (Worker 1): Intel Core i9-12900 (8P+8E, 24T), D-Link LAN 3/4
+192.168.250.2 slots=24
+
+# Node 3 (Worker 2): Intel Core i9-12900 (8P+8E, 24T), D-Link LAN 3/4
+192.168.250.3 slots=24
