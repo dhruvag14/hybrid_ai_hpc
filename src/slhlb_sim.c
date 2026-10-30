@@ -1,0 +1,1653 @@
+/**
+ * slhlb_sim.c — Self-Learning Hybrid Load Balancing (SL-HLB) on a real
+ * block-structured AMR solver, bare-metal MPI cluster build.
+ *
+ * Everything reported is measured on the hardware (see DECISION_LOG D-029..D-034):
+ *   - real PDEs on one global domain: heat equation (FTCS) or the
+ *     lid-driven cavity at Re = 100 (artificial compressibility), with halo
+ *     exchange between neighbouring blocks every stage;
+ *   - AMR from measured gradients; "approximate" = compute a block one level
+ *     coarser; its error is measured with full-resolution shadow steps;
+ *   - balancing on measured per-block compute time;
+ *   - network latency/bandwidth measured at start-up;
+ *   - energy from Intel RAPL every step; carbon = measured energy x a real
+ *     recorded grid-intensity trace.
+ * Validation modes: --validate ghia (Ghia et al. 1982) and --validate heat
+ * (exact Gaussian solution).
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <mpi.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include "domain.h"
+#include "solvers.h"
+#include "energy.h"
+#include "balancers.h"
+#include "zoltan_wrapper.h"
+#include "ai_engine.h"
+#include "calib.h"
+#include "select.h"
+
+#define WARMUP_STEPS        3      /* excluded from timing and counters        */
+#define STEPS_PER_CYCLE     2      /* solver sub-steps per balancing cycle     */
+#define INJECT_INTERVAL     8      /* perturbation event every N steps          */
+#define SHADOW_INTERVAL     4      /* approx-error shadow sample every N steps  */
+#define LOCK_STEPS          3      /* a migrated block stays put this long      */
+#define IMBALANCE_THRESH    0.10   /* base threshold, scaled down at high ranks */
+#define HIGH_RANK_THRESH    6
+#define MIGRATION_HORIZON   10     /* steps over which a migration must pay off */
+#define APPROX_COST_RATIO   0.25   /* coarsened block: 1/4 of the cells          */
+#define APPROX_BAN_STEPS    16     /* block over the error limit: no approx this long */
+#define TAG_MIG_READY       98
+#define TAG_MIG_DATA        99
+#define RL_MODEL_PATH       "ai_models/rl_agent.onnx"
+#define CALIB_STATE_PATH    "ai_models/calib_state.txt"
+#define SELECT_STATE_PATH   "ai_models/select_state.txt"
+#define DEFAULT_TRACE       "data/carbon_trace_uk.csv"
+
+enum Balancer {BALANCER_PROPOSED, BALANCER_BASELINE, BALANCER_DIFFUSION, BALANCER_GREEDY, BALANCER_ZOLTAN, BALANCER_HYBRID_AI};
+static const char *balancer_names[] = {"proposed", "baseline", "diffusion", "greedy", "zoltan", "hybrid-ai"};
+static const char *workload_names[] = {"heat", "navier"};
+
+static int g_verbose = 0;
+
+/* Ablation variants of the proposed engine (D-045): which component is off. */
+enum Ablation {ABL_NONE, ABL_MIGONLY, ABL_APXONLY, ABL_NOGUARD, ABL_NOCARBON, ABL_OLDCARBON};
+static const char *ablation_names[] = {"none", "migonly", "apxonly", "noguard", "nocarbon", "oldcarbon"};
+#define N_ABLATIONS 6
+
+/* Noise gate (D-049, revised D-053): every block keeps an EMA variance of its
+   measured step time around its EMA mean (timing noise only: a block's cost
+   does not change when it moves); a rank's noise variance is the sum over its
+   blocks. An action must predict a gain above g_noise_k standard deviations.
+   (The first version used the variance of each rank's total load, which our
+   own moves and AMR inflate, so the gate blocked almost every plan.) */
+#define COST_VAR_BETA 0.25
+static double *g_load_var = NULL;
+static double g_noise_k = 2.0;
+/* Sequential noise test (D-054): decisions use EMA block costs (weight 0.5 on
+   the newest sample), whose variance is beta/(2-beta) = 1/3 of one sample's,
+   and an imbalance on the same hot rank for n consecutive cycles shrinks the
+   uncertainty of its mean by sqrt(n). Threshold = K sqrt(var_ema / n). */
+#define EMA_VAR_FACTOR (1.0 / 3.0)
+static int g_hot_prev = -1, g_persist = 0;
+static long g_gated = 0;              /* decisions where the gate blocked every move (rank 0) */
+
+/* Carbon-aware accuracy budget (D-048): per-block error budget factor and
+   alpha window from the grid's carbon intensity (clean ... dirty). */
+#define BUDGET_FACTOR_CLEAN 0.5
+#define BUDGET_FACTOR_DIRTY 2.0
+/* Current budget (error budget x carbon factor); a block may be approximated
+   only while its accumulated error is below it, so headroom returns when the
+   grid gets dirtier (no permanent ban). 0 = no budget. */
+static double g_budget_now = 0.0;
+static int g_ablation = ABL_NONE;
+
+/* Strategies the engines choose between every cycle (D-053). */
+enum { STRAT_GREEDY = 0, STRAT_DIFFUSION = 1, STRAT_SINGLE = 2, STRAT_APPROX = 3, STRAT_NONE = 4, N_STRAT = 5 };
+static const char *strat_names[N_STRAT] = {"GREEDY", "DIFFUSION", "SINGLE", "APPROX", "NONE"};
+
+/* ======================================================= network probe */
+static double g_net_lat = 1.0e-4, g_net_bw = 1.17e7, g_intra_lat = 5.0e-6, g_intra_bw = 1.17e7;
+static int *node_of = NULL, num_nodes = 1;
+static double *lat_matrix = NULL;
+
+static double pingpong(int a, int b, int rank, int bytes, int iters) {
+    if (rank != a && rank != b) return 0.0;
+    char *buf = calloc((size_t)(bytes > 0 ? bytes : 1), 1);
+    int peer = (rank == a) ? b : a;
+    double t = 0.0;
+    for (int i = -2; i < iters; i++) {        /* two untimed warm-up rounds */
+        if (i == 0 && rank == a) t = MPI_Wtime();
+        if (rank == a) {
+            MPI_Send(buf, bytes, MPI_BYTE, peer, 7, MPI_COMM_WORLD);
+            MPI_Recv(buf, bytes, MPI_BYTE, peer, 7, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        } else {
+            MPI_Recv(buf, bytes, MPI_BYTE, peer, 7, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            MPI_Send(buf, bytes, MPI_BYTE, peer, 7, MPI_COMM_WORLD);
+        }
+    }
+    free(buf);
+    return (rank == a) ? (MPI_Wtime() - t) / (2.0 * iters) : 0.0;
+}
+
+/* Node identity, measured latency/bandwidth, node-aware latency matrix. */
+static void init_topology(int size, int rank, MPI_Comm node_comm) {
+    int leader = rank;
+    MPI_Bcast(&leader, 1, MPI_INT, 0, node_comm);
+    node_of = malloc(size * sizeof(int));
+    MPI_Allgather(&leader, 1, MPI_INT, node_of, 1, MPI_INT, MPI_COMM_WORLD);
+    num_nodes = 0;
+    for (int r = 0; r < size; r++) if (node_of[r] == r) num_nodes++;
+    int remote = -1, local = -1;
+    for (int r = 1; r < size; r++) {
+        if (node_of[r] != node_of[0] && remote < 0) remote = r;
+        if (node_of[r] == node_of[0] && local < 0) local = r;
+    }
+    double probe[3] = {g_net_lat, g_net_bw, g_intra_lat};
+    int big = 128 * 128 * (int)sizeof(double);
+    int peer = (remote >= 0) ? remote : local;
+    if (peer >= 0) {
+        double t_small = pingpong(0, peer, rank, 8, 50);
+        double t_big = pingpong(0, peer, rank, big, 10);
+        if (rank == 0) { probe[0] = t_small; if (t_big > t_small) probe[1] = big / (t_big - t_small); }
+    }
+    if (remote >= 0 && local >= 0) { double t = pingpong(0, local, rank, 8, 50); if (rank == 0) probe[2] = t; }
+    else if (rank == 0) probe[2] = probe[0];
+    MPI_Bcast(probe, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    g_net_lat = probe[0]; g_net_bw = probe[1]; g_intra_lat = probe[2];
+
+    /* Intra-node bandwidth (D-040): first pair of ranks sharing a node (the
+       same pair on every rank, from node_of). Without such a pair no move can
+       stay inside a node, and the network value is kept. */
+    g_intra_bw = g_net_bw;                         /* single node: the probe above was intra */
+    if (remote >= 0) {
+        int a = -1, b = -1;
+        for (int i = 0; i < size && a < 0; i++)
+            for (int j = i + 1; j < size; j++)
+                if (node_of[i] == node_of[j]) { a = i; b = j; break; }
+        if (a >= 0) {
+            double ts = pingpong(a, b, rank, 8, 50), tb = pingpong(a, b, rank, big, 10), bw = g_net_bw;
+            if (rank == a && tb > ts) bw = big / (tb - ts);
+            MPI_Bcast(&bw, 1, MPI_DOUBLE, a, MPI_COMM_WORLD);
+            g_intra_bw = bw;
+        }
+    }
+    double intra_ratio = (remote >= 0 && g_net_lat > 0.0) ? g_intra_lat / g_net_lat : 1.0;
+    lat_matrix = malloc((size_t)size * size * sizeof(double));
+    for (int i = 0; i < size; i++)
+        for (int j = 0; j < size; j++)
+            lat_matrix[i * size + j] = (i == j) ? 0.0 : (node_of[i] == node_of[j] ? intra_ratio : 1.0);
+    if (rank == 0) {
+        printf("  [topology] nodes=%d  %s lat=%.1f us  bw=%.1f MB/s  intra-node lat=%.1f us  bw=%.1f MB/s\n",
+               num_nodes, remote >= 0 ? "inter-node" : "intra-node", g_net_lat * 1e6, g_net_bw / 1e6, g_intra_lat * 1e6, g_intra_bw / 1e6);
+        fflush(stdout);
+    }
+}
+
+/* ===================================================== performance state */
+typedef struct {
+    double alpha, alpha_min, alpha_max;
+    int    alpha_locked;
+    double err_est;                 /* EMA of measured approximation error   */
+    double err_limit;
+    double t_prev;
+    int    state, state_changes, carbon_thrift_steps;
+    double carbon_intensity;
+    int    carbon_band;             /* 0 clean (< p25), 1 mid, 2 dirty (> p75)   */
+    double budget_factor;           /* error-budget multiplier (D-048)            */
+    int    carbon_budget;           /* 1: carbon-aware budget active this step    */
+    double budget_factor_sum; int budget_factor_n;
+    double apx_band[3];             /* approximate block-steps per carbon band    */
+    double band_steps[3];           /* steps per carbon band                      */
+    long   carbon_held;             /* approximations held back on a clean grid   */
+    /* measured counters (reset at warm-up) */
+    double compute_time, comm_time, shadow_time, cell_updates, halo_bytes, total_bytes;
+    int    migrations, approximations;
+    int    approx_refused, approx_reverts;   /* hard error limit (D-036)         */
+    int    budget_restores;                  /* error budget spent (D-046)       */
+    double err_over_limit;                   /* error samples above the limit    */
+    double approx_block_steps;
+    double err_sum, err_max; int err_samples;
+    double ns_residual_sum, ns_residual_cells;
+    long   act_mig, act_apx, act_none, act_mig_local;
+    long   strat[N_STRAT];          /* strategy chosen per decision (D-053)        */
+    long   rl_guided;               /* RL decisions replaced by the analytic one   */
+    double mig_step;                /* this rank's move time in the current step   */
+    int    onnx_reloads, online_train_triggers;
+    long   deferred;                /* actions held back by hysteresis (D-043) */
+} PerfState;
+
+/* ===================================================== feedback & carbon */
+static void tune_alpha(PerfState *ps, double delta) {
+    if (ps->alpha_locked) return;
+    double a = ps->alpha;
+    if (ps->err_est >= 0.8 * ps->err_limit) a -= 0.20;   /* measured-error guard */
+    else if (delta > 0.0) a += 0.15;                     /* cycle got slower      */
+    else a -= 0.10;
+    if (a < ps->alpha_min) a = ps->alpha_min;
+    if (a > ps->alpha_max) a = ps->alpha_max;
+    ps->alpha = a;
+}
+
+/* Governor on the REAL trace: thresholds are the trace's quartiles. */
+static void apply_carbon_policy(PerfState *ps, const CarbonTrace *tr, double ci, int proposed) {
+    ps->carbon_intensity = ci;
+    ps->carbon_band = (ci > tr->p75) ? 2 : (ci < tr->p25 ? 0 : 1);
+    ps->budget_factor = 1.0;
+    ps->carbon_budget = 0;
+    if (!proposed || g_ablation == ABL_NOCARBON) return;
+    int prev = ps->state, locked = ps->alpha_locked;
+    if (g_ablation != ABL_OLDCARBON) {
+        /* D-048: spend accuracy when energy is carbon-expensive. Dirty grid:
+           larger error budget and a higher alpha (approximation weighted up);
+           clean grid: smaller budget, alpha capped (compute at full resolution). */
+        double t = (ci - tr->p25) / (tr->p75 - tr->p25 > 0 ? tr->p75 - tr->p25 : 1.0);
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        ps->budget_factor = BUDGET_FACTOR_CLEAN + (BUDGET_FACTOR_DIRTY - BUDGET_FACTOR_CLEAN) * t;
+        ps->carbon_budget = 1;
+        if (!locked) {
+            ps->alpha_min = 1.0 + 1.0 * t;
+            ps->alpha_max = 1.5 + 2.0 * t;
+            if (ps->alpha < ps->alpha_min) ps->alpha = ps->alpha_min;
+            if (ps->alpha > ps->alpha_max) ps->alpha = ps->alpha_max;
+        }
+        ps->state = ps->carbon_band;
+        if (ps->carbon_band == 2) ps->carbon_thrift_steps++;
+        if (ps->state != prev) ps->state_changes++;
+        return;
+    }
+    /* Pre-D-048 governor (ablation "oldcarbon"): caps alpha when the grid is dirty. */
+    if (ci > tr->p75) {
+        if (!locked) { ps->alpha_max = 2.0; if (ps->alpha < 1.5) ps->alpha = 1.5; }
+        ps->carbon_thrift_steps++;
+        ps->state = 2;
+    } else if (ci < tr->p25) {
+        if (!locked) ps->alpha_max = 3.5;
+        ps->state = (ps->approximations > 0) ? 1 : 0;
+    } else {
+        double t = (ci - tr->p25) / (tr->p75 - tr->p25 > 0 ? tr->p75 - tr->p25 : 1.0);
+        if (!locked) ps->alpha_max = 3.5 - 1.5 * t;
+        ps->state = 1;
+    }
+    if (ps->state != prev) ps->state_changes++;
+}
+
+/* ============================================================ migration */
+static int find_free_slot(Block *blocks) {
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (!blocks[i].active) return i;
+    return -1;
+}
+
+/*
+ * Two-phase handshake between exactly two ranks (deadlock-free; D-003):
+ *   dest -> src : READY (1 if a free slot exists)
+ *   src  -> dest: header (or -1 sentinel if cancelled), then the block data.
+ * Ranks not named return immediately. Returns 1 on the rank that sent.
+ */
+static int migrate_block(Block *blocks, int src, int dest, int idx, int step, PerfState *ps, int rank) {
+    if (src < 0 || dest < 0 || src == dest) return 0;
+    if (rank != src && rank != dest) return 0;
+    double t0 = MPI_Wtime(), t_move = -1.0;       /* t_move: after the handshake (D-058) */
+    int moved = 0;
+    if (rank == dest) {
+        int slot = find_free_slot(blocks);
+        int ready = (slot != -1);
+        MPI_Send(&ready, 1, MPI_INT, src, TAG_MIG_READY, MPI_COMM_WORLD);
+        if (ready) {
+            int hdr[8];
+            MPI_Recv(hdr, 8, MPI_INT, src, TAG_MIG_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            t_move = MPI_Wtime();
+            if (hdr[0] >= 0) {
+                Block *b = &blocks[slot];
+                memset(b, 0, sizeof(*b));
+                b->id = hdr[0]; b->bx = hdr[1]; b->by = hdr[2]; b->level = hdr[3]; b->approx = hdr[4];
+                b->approx_ban_until = hdr[7];
+                block_alloc(b, hdr[5], hdr[6]);
+                size_t cnt = (size_t)b->nf * FSTRIDE(b->n) * FSTRIDE(b->n);
+                MPI_Recv(b->f, (int)cnt, MPI_DOUBLE, src, TAG_MIG_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                double tail[3];
+                MPI_Recv(tail, 3, MPI_DOUBLE, src, TAG_MIG_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                b->cost_ema = tail[0]; b->err_acc = tail[1]; b->cost_var = tail[2];
+                b->locked_until = step + LOCK_STEPS;
+                b->active = 1;
+            }
+        }
+    } else {
+        int ready = 0;
+        MPI_Recv(&ready, 1, MPI_INT, dest, TAG_MIG_READY, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        t_move = MPI_Wtime();
+        Block *b = (idx >= 0 && idx < MAX_LOCAL_BLOCKS && blocks[idx].active) ? &blocks[idx] : NULL;
+        if (ready) {
+            if (!b || b->locked_until > step) {
+                int sig[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                MPI_Send(sig, 8, MPI_INT, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
+            } else {
+                int hdr[8] = {b->id, b->bx, b->by, b->level, b->approx, b->n, b->nf, b->approx_ban_until};
+                size_t cnt = (size_t)b->nf * FSTRIDE(b->n) * FSTRIDE(b->n);
+                MPI_Send(hdr, 8, MPI_INT, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
+                MPI_Send(b->f, (int)cnt, MPI_DOUBLE, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
+                double tail[3] = {b->cost_ema, b->err_acc, b->cost_var};
+                MPI_Send(tail, 3, MPI_DOUBLE, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
+                ps->total_bytes += (double)cnt * sizeof(double) + sizeof(hdr) + sizeof(tail);
+                block_free(b);
+                ps->migrations++;
+                moved = 1;
+            }
+        }
+    }
+    ps->comm_time += MPI_Wtime() - t0;
+    if (t_move > 0.0) ps->mig_step += MPI_Wtime() - t_move;   /* transfer only, no waiting for the partner */
+    return moved;
+}
+
+/* Most expensive movable block (measured cost). */
+static int pick_costliest(Block *blocks, int step, int need_not_approx) {
+    int best = -1;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active || b->locked_until > step) continue;
+        if (need_not_approx && (b->approx || b->approx_ban_until > step)) continue;
+        if (need_not_approx && g_budget_now > 0.0 && b->err_acc >= g_budget_now) continue;   /* D-046/D-048 */
+        if (best < 0 || b->cost_ema > blocks[best].cost_ema) best = i;
+    }
+    return best;
+}
+
+/* Hilbert outlier: movable block farthest from the rank's mean curve position. */
+static int pick_hilbert_outlier(const Domain *d, Block *blocks, int step) {
+    double sum = 0.0; int n = 0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
+        if (blocks[i].active) { sum += block_hilbert_key(d, &blocks[i]); n++; }
+    if (n == 0) return -1;
+    double avg = sum / n; int best = -1; double bd = -1.0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active || b->locked_until > step) continue;
+        double dd = fabs(block_hilbert_key(d, b) - avg);
+        if (dd > bd) { bd = dd; best = i; }
+    }
+    return best;
+}
+
+/* ====================================================== decision engine */
+typedef struct { double load, nblocks, bytes, max_n, load_var, mig_time, equiv; } RankInfo;
+/*
+ * Plan evaluation, all inputs measured (D-053): for the current loads the
+ * engine builds three migration plans -- the greedy plan (up to MAX_PLAN
+ * hot->cold moves), the diffusion plan (ring-neighbour moves) and the best
+ * single move from the hot rank -- and replays each one on the measured rank
+ * loads (one block of a rank carries load/blocks of it):
+ *   gain = max load before - max load after         (s per step)
+ *   cost = critical path of the one-off move costs   (each move costs
+ *          (lat_matrix * latency + block bytes / bandwidth) * carbon scale on
+ *          both ranks; a rank does its moves one after the other)
+ *   net  = HORIZON * gain - cost
+ * A plan is gated (D-049) unless gain > K sqrt(var_src + var_dst) for its
+ * noisiest move. Approximating one block of the hot rank:
+ *   gain_apx = hot - max(hot - block*(1 - APPROX_COST_RATIO), 2nd load)
+ *   benefit  = (1 - 1/alpha) * gain_apx * HORIZON
+ * SL-HLB runs the ungated plan with the largest positive net if it beats the
+ * approximation benefit, otherwise it approximates. SL-HLB-RL sees the same
+ * predictions as features and picks the strategy itself.
+ */
+typedef struct {
+    int hot, imbalanced;
+    double avg;
+    MigrationPair mv[3][MAX_PLAN];   /* plans for GREEDY, DIFFUSION, SINGLE */
+    int nmv[3];
+    double gain[N_STRAT], net[N_STRAT], cost[N_STRAT], noise[N_STRAT];
+    int gated[N_STRAT];
+    double apx_benefit;               /* alpha-weighted, used by SL-HLB      */
+} PlanEval;
+
+static void value_plan(const RankInfo *info, int size, const MigrationPair *mv, int n, double scale,
+                       double *gain, double *cost, double *noise) {
+    double *p = malloc((size_t)size * sizeof(double)), *nb = malloc((size_t)size * sizeof(double));
+    double *cr = calloc((size_t)size, sizeof(double));
+    double before = 0.0, after = 0.0, var = 0.0;
+    for (int r = 0; r < size; r++) {
+        p[r] = info[r].load; nb[r] = info[r].nblocks;
+        if (p[r] > before) before = p[r];
+    }
+    for (int k = 0; k < n; k++) {
+        int s = mv[k].src, d = mv[k].dest;
+        if (s < 0 || d < 0 || s == d || nb[s] <= 1.0) continue;
+        double unit = p[s] / nb[s];
+        p[s] -= unit; nb[s] -= 1.0; p[d] += unit; nb[d] += 1.0;
+        double bytes = info[s].nblocks > 0 ? info[s].bytes / info[s].nblocks : 0.0;
+        double bw = (node_of[s] == node_of[d]) ? g_intra_bw : g_net_bw;
+        double c = (lat_matrix[s * size + d] * g_net_lat + bytes / bw) * scale;
+        cr[s] += c; cr[d] += c;
+        if (g_load_var && g_load_var[s] + g_load_var[d] > var) var = g_load_var[s] + g_load_var[d];
+    }
+    double cmax = 0.0;
+    for (int r = 0; r < size; r++) { if (p[r] > after) after = p[r]; if (cr[r] > cmax) cmax = cr[r]; }
+    *gain = before - after;
+    *cost = cmax;
+    *noise = (g_noise_k > 0.0) ? g_noise_k * sqrt(var * EMA_VAR_FACTOR / (g_persist > 0 ? g_persist : 1)) : 0.0;
+    free(p); free(nb); free(cr);
+}
+
+static void evaluate_plans(const RankInfo *info, int size, double alpha, double ci, const CarbonTrace *tr,
+                           PlanEval *pe) {
+    memset(pe, 0, sizeof(*pe));
+    for (int s = 0; s < N_STRAT; s++) pe->net[s] = -1e30;
+    pe->net[STRAT_NONE] = 0.0;
+    double total = 0.0; int hot = 0;
+    for (int r = 0; r < size; r++) { total += info[r].load; if (info[r].load > info[hot].load) hot = r; }
+    pe->hot = hot;
+    pe->avg = total / size;
+    double thresh = IMBALANCE_THRESH;
+    if (size >= HIGH_RANK_THRESH) thresh = IMBALANCE_THRESH / log2((double)size + 1.0);
+    pe->imbalanced = info[hot].load > pe->avg * (1.0 + thresh);
+    if (!pe->imbalanced || size < 2) { g_hot_prev = -1; g_persist = 0; return; }
+    g_persist = (hot == g_hot_prev) ? g_persist + 1 : 1;     /* same rank hot again */
+    g_hot_prev = hot;
+
+    double scale = 1.0, spread = tr->p75 - tr->p25 > 0 ? tr->p75 - tr->p25 : 1.0;
+    if (ci > tr->p50 && g_ablation != ABL_NOCARBON) { scale = 1.0 + 1.5 * (ci - tr->p50) / spread; if (scale > 2.5) scale = 2.5; }
+
+    double *p = malloc((size_t)size * sizeof(double));
+    int *nbi = malloc((size_t)size * sizeof(int));
+    for (int r = 0; r < size; r++) { p[r] = info[r].load; nbi[r] = (int)info[r].nblocks; }
+    pe->nmv[STRAT_GREEDY] = greedy_plan(p, nbi, size, pe->mv[STRAT_GREEDY], MAX_PLAN);
+    pe->nmv[STRAT_DIFFUSION] = diffusion_plan(p, nbi, size, pe->mv[STRAT_DIFFUSION], MAX_PLAN);
+    free(p); free(nbi);
+
+    /* best single move from the hot rank */
+    double best_single = -1e30;
+    for (int tgt = 0; tgt < size && info[hot].nblocks > 1.0; tgt++) {
+        if (tgt == hot) continue;
+        MigrationPair one = {hot, tgt};
+        double g, c, nz;
+        value_plan(info, size, &one, 1, scale, &g, &c, &nz);
+        if (g <= 0.0) continue;
+        double net = MIGRATION_HORIZON * g - c;
+        if (net > best_single) { best_single = net; pe->mv[STRAT_SINGLE][0] = one; pe->nmv[STRAT_SINGLE] = 1; }
+    }
+
+    for (int s = STRAT_GREEDY; s <= STRAT_SINGLE; s++) {
+        if (pe->nmv[s] <= 0) continue;
+        double g, c, nz;
+        value_plan(info, size, pe->mv[s], pe->nmv[s], scale, &g, &c, &nz);
+        pe->gain[s] = g;
+        pe->net[s] = MIGRATION_HORIZON * g - c;
+        pe->gated[s] = (g <= nz);
+        pe->cost[s] = c;
+        pe->noise[s] = nz;
+    }
+
+    double nb = info[hot].nblocks > 0 ? info[hot].nblocks : 1.0;
+    double block = info[hot].load / nb, second = 0.0;
+    for (int r = 0; r < size; r++) if (r != hot && info[r].load > second) second = info[r].load;
+    double apx_hot = info[hot].load - block * (1.0 - APPROX_COST_RATIO);
+    double gain_apx = info[hot].load - (apx_hot > second ? apx_hot : second);
+    pe->gain[STRAT_APPROX] = gain_apx;
+    pe->net[STRAT_APPROX] = MIGRATION_HORIZON * gain_apx;
+    pe->apx_benefit = (alpha > 1.0 ? 1.0 - 1.0 / alpha : 0.0) * gain_apx * MIGRATION_HORIZON;
+    pe->noise[STRAT_APPROX] = (g_noise_k > 0.0 && g_load_var)
+        ? g_noise_k * sqrt(g_load_var[hot] * EMA_VAR_FACTOR / g_persist) : 0.0;
+    pe->gated[STRAT_APPROX] = gain_apx <= pe->noise[STRAT_APPROX];
+}
+
+/* SL-HLB's choice from the evaluation; returns the strategy. */
+static int choose_proposed(const PlanEval *pe) {
+    if (!pe->imbalanced) return STRAT_NONE;
+    if (g_ablation == ABL_APXONLY) return STRAT_APPROX;
+    int best = -1, gated = 0;
+    double bn = 0.0;
+    for (int s = STRAT_GREEDY; s <= STRAT_SINGLE; s++) {
+        if (pe->nmv[s] <= 0 || pe->net[s] <= 0.0) continue;
+        if (pe->gated[s]) { gated = 1; continue; }
+        if (pe->net[s] > bn) { bn = pe->net[s]; best = s; }
+    }
+    if (g_ablation == ABL_MIGONLY) { if (best < 0 && gated) g_gated++; return best >= 0 ? best : STRAT_NONE; }
+    if (best >= 0 && bn > pe->apx_benefit) return best;
+    if (!pe->gated[STRAT_APPROX] && pe->gain[STRAT_APPROX] > 0.0) return STRAT_APPROX;
+    g_gated++;                                   /* nothing predicts a gain above the noise */
+    return best >= 0 ? best : STRAT_NONE;
+}
+
+/* RL state (D-053): the four measured features plus the plan evaluator's
+   predicted net benefits of greedy, diffusion and approximation, normalised by
+   HORIZON x mean load and clipped to [-1, 1] (-1 = no plan). */
+static void rl_state(const PlanEval *pe, double imbalance, double transfer, double err_ratio, double size_ratio,
+                     double *s) {
+    s[0] = imbalance / 2.5 < 1.0 ? imbalance / 2.5 : 1.0;
+    s[1] = transfer / 0.1 < 1.0 ? transfer / 0.1 : 1.0;
+    s[2] = (err_ratio < 2.0 ? err_ratio : 2.0) / 2.0;
+    s[3] = size_ratio < 1.0 ? size_ratio : 1.0;
+    int idx[3] = {STRAT_GREEDY, STRAT_DIFFUSION, STRAT_APPROX};
+    double norm = MIGRATION_HORIZON * (pe->avg > 0.0 ? pe->avg : 1.0);
+    for (int k = 0; k < 3; k++) {
+        double v = (pe->net[idx[k]] <= -1e29) ? -1.0 : pe->net[idx[k]] / norm;
+        s[4 + k] = v > 1.0 ? 1.0 : (v < -1.0 ? -1.0 : v);
+    }
+}
+
+/* ================================================================ helpers */
+static int event_block(int k, int nb) {        /* scenario-fixed event location sequence */
+    unsigned long long h = 2654435761ULL * (unsigned long long)(k + 1);
+    return (int)(h % (unsigned long long)nb);
+}
+
+static int max_res(const Domain *d) {
+    int m = 0;
+    for (int i = 0; i < d->nb; i++) if (d->res[i] > m) m = d->res[i];
+    return m;
+}
+
+/* D-038 investigation: SLHLB_SHADOW_DEBUG=1 builds all three shadow variants
+   for every sample and prints their errors (costly; never in benchmarks). */
+static int g_shadow_debug = 0;
+static double *dbg_shadow[MAX_LOCAL_BLOCKS][3];
+static int dbg_n[MAX_LOCAL_BLOCKS], dbg_first[MAX_LOCAL_BLOCKS];
+
+static void shadow_step(Domain *d, Block *b, double dt) {
+    Block s = *b; s.f = b->shadow; s.n = b->shadow_n; s.shadow = NULL; s.fine0 = NULL;
+    if (d->workload == WORKLOAD_HEAT) heat_update(d, &s, dt, NULL);
+    else { ns_velocity_update(d, &s, dt, NULL); domain_apply_bc(d, &s, 2); ns_pressure_update(d, &s, dt, NULL); }
+}
+
+/* One full time step of the PDE over all local blocks (heat: 1 stage,
+   navier: velocity stage, halo exchange of (u,v), pressure stage). Approx
+   blocks marked for shadowing get a full-resolution reference step. */
+/* Communication/computation overlap (D-050): per-block scratch buffers that
+   survive between the interior and the ring pass of one update stage. */
+static int g_overlap = 1;
+/* SL-HLB-RL learner (D-056): online-learned calibration of the cost model
+   (default) or the earlier actor-critic policy (--learner ac, for comparison). */
+enum { LEARNER_MODEL = 0, LEARNER_AC = 1, LEARNER_SELECT = 2 };
+static int g_learner = LEARNER_SELECT;     /* D-058: strategy selection by default */
+#define CALIB_EXPLORE 0.2
+/* Fused per-step collectives (D-050): one allgather carries loads, error sums,
+   migration counts and rank 0's cycle time; every rank then computes the same
+   decision (except hybrid-ai, whose model runs on rank 0), and the "approx
+   applied" flag rides on the table sync. 0 = pre-D-050 separate calls. */
+static int g_fused = 1;
+#define EXT 11                         /* doubles per rank in the fused allgather */
+static double *g_scratch[MAX_LOCAL_BLOCKS];
+static size_t g_scratch_len[MAX_LOCAL_BLOCKS];
+
+static double *scratch_for(int i, const Block *b) {
+    size_t need = solver_scratch(b);
+    if (g_scratch_len[i] < need) {
+        free(g_scratch[i]);
+        g_scratch[i] = malloc(need * sizeof(double));
+        g_scratch_len[i] = need;
+    }
+    return g_scratch[i];
+}
+
+typedef void (*PartUpdate)(const Domain *, Block *, double, SolverStats *, double *, int);
+
+/* Halo exchange of the first nfx fields with the interior cells of every
+   block computed while the messages are in flight. The block data is not
+   modified (results stay in the scratch buffers) until finish_stage(). */
+static void exchange_overlapped(Domain *d, Block *blocks, double dt, PerfState *ps, double *block_time,
+                                SolverStats *st, int nfx, int stage, PartUpdate fn) {
+    HaloExchange hx;
+    double tc = MPI_Wtime();
+    ps->halo_bytes += domain_exchange_begin(d, blocks, MAX_LOCAL_BLOCKS, nfx, stage, &hx);
+    ps->comm_time += MPI_Wtime() - tc;
+    if (g_overlap)
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            Block *b = &blocks[i];
+            if (!b->active) continue;
+            double t0 = MPI_Wtime();
+            fn(d, b, dt, st, scratch_for(i, b), PART_INTERIOR);
+            block_time[i] += MPI_Wtime() - t0;
+            tc = MPI_Wtime();
+            domain_exchange_progress(&hx);
+            ps->comm_time += MPI_Wtime() - tc;
+        }
+    tc = MPI_Wtime();
+    domain_exchange_end(d, blocks, MAX_LOCAL_BLOCKS, &hx);
+    ps->comm_time += MPI_Wtime() - tc;
+}
+
+static void finish_block(Domain *d, Block *b, int i, double dt, double *block_time, SolverStats *st, PartUpdate fn) {
+    double t0 = MPI_Wtime();
+    fn(d, b, dt, st, scratch_for(i, b), g_overlap ? PART_RING : PART_ALL);
+    block_time[i] += MPI_Wtime() - t0;
+}
+
+static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
+                          double *block_time, int do_shadow, SolverStats *st) {
+    PartUpdate first = (d->workload == WORKLOAD_HEAT) ? heat_update_part : ns_velocity_update_part;
+    exchange_overlapped(d, blocks, dt, ps, block_time, st, d->nf, 0, first);
+
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        if (b->approx && (do_shadow == 2 || (do_shadow == 1 && !b->err_measured))) {
+            double ts = MPI_Wtime();
+            int mode = (!b->err_measured && b->fine0) ? SHADOW_FINE0 : SHADOW_LINEAR;
+            if (g_shadow_debug) {                     /* all variants, for D-038 */
+                for (int m = 0; m < 3; m++) {
+                    b->shadow = NULL;
+                    if (block_make_shadow(b, m) == 0) shadow_step(d, b, dt);
+                    dbg_shadow[i][m] = b->shadow; dbg_n[i] = b->shadow_n;
+                }
+                b->shadow = dbg_shadow[i][mode]; dbg_shadow[i][mode] = NULL;
+            } else if (block_make_shadow(b, mode) == 0) {
+                shadow_step(d, b, dt);
+            }
+            dbg_first[i] = !b->err_measured;
+            free(b->fine0); b->fine0 = NULL;           /* used once */
+            ps->shadow_time += MPI_Wtime() - ts;
+        }
+        finish_block(d, b, i, dt, block_time, st, first);
+    }
+    if (d->workload == WORKLOAD_NAVIER) {
+        exchange_overlapped(d, blocks, dt, ps, block_time, st, 2, 1, ns_pressure_update_part);
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
+            if (blocks[i].active) finish_block(d, &blocks[i], i, dt, block_time, st, ns_pressure_update_part);
+    }
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        if (b->approx) { ps->approx_block_steps += 1.0; ps->apx_band[ps->carbon_band] += 1.0; }
+        if (b->shadow && g_shadow_debug) {
+            int nfc = d->workload == WORKLOAD_HEAT ? 1 : 2;
+            double em[3];
+            double *keep = b->shadow;
+            for (int m = 0; m < 3; m++) {
+                if (dbg_shadow[i][m]) { b->shadow = dbg_shadow[i][m]; b->shadow_n = dbg_n[i]; em[m] = block_shadow_error(b, nfc); dbg_shadow[i][m] = NULL; }
+                else em[m] = -1.0;
+            }
+            b->shadow = keep; b->shadow_n = dbg_n[i];
+            double ek = -1.0;
+            {   /* the kept one is not freed yet: measure without freeing */
+                double *cp = malloc((size_t)b->nf * FSTRIDE(dbg_n[i]) * FSTRIDE(dbg_n[i]) * sizeof(double));
+                memcpy(cp, keep, (size_t)b->nf * FSTRIDE(dbg_n[i]) * FSTRIDE(dbg_n[i]) * sizeof(double));
+                b->shadow = cp; ek = block_shadow_error(b, nfc); b->shadow = keep;
+                printf("SHADOW_NORM block=%d cells=%d rms_ref=%.4e rms_diff=%.4e\n", b->id, b->n * b->n,
+                       sqrt(g_shadow_last_den / (b->n * b->n)), sqrt(g_shadow_last_num / (b->n * b->n)));
+            }
+            for (int m = 0; m < 3; m++) if (em[m] < 0.0) em[m] = ek;
+            printf("SHADOW_DEBUG rank=%d block=%d first=%d inject=%.4e linear=%.4e fine0=%.4e\n",
+                   d->rank, b->id, dbg_first[i], em[0], em[1], em[2]);
+        }
+        if (b->shadow) {
+            double e = block_shadow_error(b, d->workload == WORKLOAD_HEAT ? 1 : 2);
+            if (e >= 0.0) {
+                ps->err_sum += e; ps->err_samples++; if (e > ps->err_max) ps->err_max = e;
+                b->err_measured = 1; b->err_last = e;
+                if (ps->err_limit > 0.0 && e > ps->err_limit) ps->err_over_limit += 1.0;
+            }
+        }
+    }
+}
+
+/* ============================================================ validation */
+/* Ghia, Ghia & Shin (1982), J. Comput. Phys. 48:387-411, Re = 100:
+   u along the vertical centreline x = 0.5, v along the horizontal y = 0.5. */
+static const double GHIA_Y[] = {0.9766, 0.9688, 0.9609, 0.9531, 0.8516, 0.7344, 0.6172, 0.5000, 0.4531, 0.2813, 0.1719, 0.1016, 0.0703, 0.0625, 0.0547};
+static const double GHIA_U[] = {0.84123, 0.78871, 0.73722, 0.68717, 0.23151, 0.00332, -0.13641, -0.20581, -0.21090, -0.15662, -0.10150, -0.06434, -0.04775, -0.04192, -0.03717};
+static const double GHIA_X[] = {0.9688, 0.9609, 0.9531, 0.9453, 0.9063, 0.8594, 0.8047, 0.5000, 0.2344, 0.2266, 0.1563, 0.0938, 0.0781, 0.0703, 0.0625};
+static const double GHIA_V[] = {-0.05906, -0.07391, -0.08864, -0.10313, -0.16914, -0.22445, -0.24533, 0.05454, 0.17527, 0.17507, 0.16077, 0.12317, 0.10890, 0.10091, 0.09233};
+#define GHIA_N 15
+
+/* Gather field k of all (uniform-resolution) blocks into a G x G array on rank 0. */
+static double *gather_field(const Domain *d, Block *blocks, int k, int rank) {
+    int n = d->base_n, G = d->M * n;
+    double *g = NULL;
+    if (rank == 0) g = calloc((size_t)G * G, sizeof(double));
+    double *buf = malloc((size_t)n * n * sizeof(double));
+    for (int id = 0; id < d->nb; id++) {
+        int owner = d->owner[id];
+        if (rank == owner && rank != 0) {
+            int li = local_index_of(blocks, MAX_LOCAL_BLOCKS, id);
+            for (int j = 1; j <= n; j++) for (int i = 1; i <= n; i++) buf[(j - 1) * n + i - 1] = FAT(&blocks[li], k, i, j);
+            MPI_Send(buf, n * n, MPI_DOUBLE, 0, 500 + id, MPI_COMM_WORLD);
+        } else if (rank == 0) {
+            if (owner == 0) {
+                int li = local_index_of(blocks, MAX_LOCAL_BLOCKS, id);
+                for (int j = 1; j <= n; j++) for (int i = 1; i <= n; i++) buf[(j - 1) * n + i - 1] = FAT(&blocks[li], k, i, j);
+            } else {
+                MPI_Recv(buf, n * n, MPI_DOUBLE, owner, 500 + id, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            }
+            int bx = id % d->M, by = id / d->M;
+            for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) g[(size_t)(by * n + j) * G + bx * n + i] = buf[j * n + i];
+        }
+    }
+    free(buf);
+    return g;
+}
+
+/* Bilinear interpolation of a cell-centred G x G field at (x, y). */
+static double sample(const double *g, int G, double x, double y) {
+    double fx = x * G - 0.5, fy = y * G - 0.5;
+    int i = (int)floor(fx), j = (int)floor(fy);
+    if (i < 0) i = 0;
+    if (j < 0) j = 0;
+    if (i > G - 2) i = G - 2;
+    if (j > G - 2) j = G - 2;
+    double ax = fx - i, ay = fy - j;
+    return (1 - ax) * (1 - ay) * g[(size_t)j * G + i] + ax * (1 - ay) * g[(size_t)j * G + i + 1]
+         + (1 - ax) * ay * g[(size_t)(j + 1) * G + i] + ax * ay * g[(size_t)(j + 1) * G + i + 1];
+}
+
+/* Final fields for the end-to-end accuracy check (D-044): every block's
+   heat T or Navier (u, v) on a common grid of c x c cells per block
+   (restricted average from finer blocks, conservative linear prolongation
+   from coarser ones; ghosts must be current), gathered on rank 0 as
+   [block id][field][c][c]. Returns the array on rank 0, NULL elsewhere. */
+static double *final_fields(const Domain *d, Block *blocks, int rank, int size, int c, int nfc) {
+    int per = 1 + nfc * c * c, cnt = 0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) cnt++;
+    double *buf = malloc((size_t)(cnt > 0 ? cnt : 1) * per * sizeof(double));
+    double *tmp = malloc((size_t)FSTRIDE(c) * FSTRIDE(c) * sizeof(double));
+    int k = 0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        double *o = buf + (size_t)k * per;
+        o[0] = b->id;
+        int n = b->n;
+        for (int f = 0; f < nfc; f++) {
+            const double *src = b->f + (size_t)f * FSTRIDE(n) * FSTRIDE(n);
+            double *dst = o + 1 + (size_t)f * c * c;
+            if (n >= c) {
+                int r = n / c;
+                for (int j = 0; j < c; j++)
+                    for (int q = 0; q < c; q++) {
+                        double s = 0.0;
+                        for (int jj = 0; jj < r; jj++)
+                            for (int ii = 0; ii < r; ii++) s += src[(size_t)(j * r + jj + 1) * FSTRIDE(n) + q * r + ii + 1];
+                        dst[j * c + q] = s / (r * r);
+                    }
+            } else {
+                prolong_field(src, n, tmp, c / n, 1);
+                for (int j = 0; j < c; j++) memcpy(dst + (size_t)j * c, tmp + (size_t)(j + 1) * FSTRIDE(c) + 1, (size_t)c * sizeof(double));
+            }
+        }
+        k++;
+    }
+    free(tmp);
+    int mine = cnt * per;
+    int *counts = NULL, *displs = NULL;
+    double *all = NULL;
+    if (rank == 0) { counts = malloc(size * sizeof(int)); displs = malloc(size * sizeof(int)); }
+    MPI_Gather(&mine, 1, MPI_INT, counts, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if (rank == 0) {
+        long tot = 0;
+        for (int r = 0; r < size; r++) { displs[r] = (int)tot; tot += counts[r]; }
+        all = malloc((size_t)(tot > 0 ? tot : 1) * sizeof(double));
+    }
+    MPI_Gatherv(buf, mine, MPI_DOUBLE, all, counts, displs, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    free(buf);
+    double *grid = NULL;
+    if (rank == 0) {
+        grid = calloc((size_t)d->nb * nfc * c * c, sizeof(double));
+        long tot = displs[size - 1] + counts[size - 1];
+        for (long q = 0; q + per <= tot; q += per) {
+            int id = (int)all[q];
+            if (id >= 0 && id < d->nb) memcpy(grid + (size_t)id * nfc * c * c, all + q + 1, (size_t)nfc * c * c * sizeof(double));
+        }
+        free(all); free(counts); free(displs);
+    }
+    return grid;
+}
+
+static int run_validation(const char *which, int M, int base_n, double t_end, int rank, int size) {
+    int ghia = (strcmp(which, "ghia") == 0);
+    Domain d;
+    domain_init(&d, M, base_n, 0, ghia ? WORKLOAD_NAVIER : WORKLOAD_HEAT, rank, size);
+    Block *blocks = calloc(MAX_LOCAL_BLOCKS, sizeof(Block));
+    if (domain_create_blocks(&d, blocks, MAX_LOCAL_BLOCKS) < 0) { if (rank == 0) fprintf(stderr, "too many blocks per rank\n"); return 1; }
+    const double s0 = 0.05;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        solver_init_block(&d, b);
+        if (!ghia) {                                     /* Gaussian, amplitude 1, centred */
+            for (int j = 1; j <= b->n; j++) for (int q = 1; q <= b->n; q++) {
+                double x = (b->bx + (q - 0.5) / b->n) / M, y = (b->by + (j - 0.5) / b->n) / M;
+                FAT(b, 0, q, j) = exp(-((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)) / (2 * s0 * s0));
+            }
+        }
+    }
+    domain_sync_tables(&d, blocks, MAX_LOCAL_BLOCKS, NULL);
+    double dt = solver_dt(&d, base_n), t = 0.0, t0 = MPI_Wtime();
+    long steps = 0;
+    PerfState ps; memset(&ps, 0, sizeof(ps));
+    double *bt = calloc(MAX_LOCAL_BLOCKS, sizeof(double));
+    if (rank == 0) printf("  [validate %s] grid %dx%d (%d blocks/side x %d), dt=%.3e, t_end=%.4f\n", which, M * base_n, M * base_n, M, base_n, dt, t_end);
+    while (t < t_end - 1e-15) {
+        double h = (t + dt > t_end) ? t_end - t : dt;
+        solve_substep(&d, blocks, h, &ps, bt, 0, NULL);
+        t += h; steps++;
+        if (ghia && rank == 0 && steps % 5000 == 0) { printf("    t=%.2f\n", t); fflush(stdout); }
+    }
+    domain_exchange(&d, blocks, MAX_LOCAL_BLOCKS, d.nf, 0);
+    double wall = MPI_Wtime() - t0;
+    int G = M * base_n;
+    if (ghia) {
+        double *U = gather_field(&d, blocks, 0, rank), *V = gather_field(&d, blocks, 1, rank);
+        double ds = 0.0, dc = 0.0;
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) ns_divergence(&d, &blocks[i], &ds, &dc);
+        double gds = 0.0, gdc = 0.0;
+        MPI_Reduce(&ds, &gds, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&dc, &gdc, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (rank == 0) {
+            mkdir("results", 0755);
+            FILE *fp = fopen("results/ghia_validation.csv", "w");
+            if (fp) fprintf(fp, "profile,coord,ghia,simulated\n");
+            double su = 0, mu = 0, sv = 0, mv = 0;
+            for (int k = 0; k < GHIA_N; k++) {
+                double u = sample(U, G, 0.5, GHIA_Y[k]), v = sample(V, G, GHIA_X[k], 0.5);
+                double eu = fabs(u - GHIA_U[k]), ev = fabs(v - GHIA_V[k]);
+                su += eu * eu; sv += ev * ev;
+                if (eu > mu) mu = eu;
+                if (ev > mv) mv = ev;
+                if (fp) fprintf(fp, "u(x=0.5),%.4f,%.5f,%.5f\nv(y=0.5),%.4f,%.5f,%.5f\n", GHIA_Y[k], GHIA_U[k], u, GHIA_X[k], GHIA_V[k], v);
+            }
+            if (fp) fclose(fp);
+            printf("METRIC_VALIDATION: ghia\nMETRIC_GRID: %d\nMETRIC_SIM_TIME: %.3f\nMETRIC_STEPS: %ld\nMETRIC_WALL_TIME: %.3f\n", G, t, steps, wall);
+            printf("METRIC_GHIA_U_RMS_ERR: %.5f\nMETRIC_GHIA_U_MAX_ERR: %.5f\n", sqrt(su / GHIA_N), mu);
+            printf("METRIC_GHIA_V_RMS_ERR: %.5f\nMETRIC_GHIA_V_MAX_ERR: %.5f\n", sqrt(sv / GHIA_N), mv);
+            printf("METRIC_WORKLOAD_DIVERGENCE: %.6e\n", gdc > 0 ? gds / gdc : 0.0);
+            printf("  wrote results/ghia_validation.csv\n");
+        }
+        free(U); free(V);
+    } else {
+        double *T = gather_field(&d, blocks, 0, rank);
+        if (rank == 0) {
+            double s2 = s0 * s0 + 2.0 * HEAT_KAPPA * t, num = 0, den = 0, mx = 0;
+            for (int j = 0; j < G; j++) for (int i = 0; i < G; i++) {
+                double x = (i + 0.5) / G, y = (j + 0.5) / G;
+                double ex = (s0 * s0 / s2) * exp(-((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)) / (2 * s2));
+                double e = T[(size_t)j * G + i] - ex;
+                num += e * e; den += ex * ex;
+                if (fabs(e) > mx) mx = fabs(e);
+            }
+            printf("METRIC_VALIDATION: heat\nMETRIC_GRID: %d\nMETRIC_SIM_TIME: %.6f\nMETRIC_STEPS: %ld\nMETRIC_WALL_TIME: %.3f\n", G, t, steps, wall);
+            printf("METRIC_HEAT_L2_REL_ERR: %.6e\nMETRIC_HEAT_MAX_ABS_ERR: %.6e\n", sqrt(num / den), mx);
+        }
+        free(T);
+    }
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) block_free(&blocks[i]);
+    free(blocks); free(bt); domain_free(&d);
+    return 0;
+}
+
+/* ================================================================== main */
+int main(int argc, char **argv) {
+    MPI_Init(&argc, &argv);
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm node_comm;
+    int node_rank = 0;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node_comm);
+    MPI_Comm_rank(node_comm, &node_rank);
+
+    enum Balancer balancer = BALANCER_PROPOSED;
+    enum Workload workload = WORKLOAD_HEAT;
+    int num_steps = 40, substeps = STEPS_PER_CYCLE, zoltan_interval = 1;
+    int M = 0, base_n = 128, base_n_given = 0, lmax = 2, lock_alpha = 0, seed_given = 0;
+    int hysteresis = 1;
+    double err_budget = 0.01;
+    const char *ref_out = NULL, *ref_in = NULL;
+    unsigned seed = 0;
+    double alpha_override = -1.0, err_limit = 0.02, val_t_end = -1.0;
+    const char *trace_path = DEFAULT_TRACE, *validate = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int more = (i + 1 < argc);
+        if (!strcmp(a, "--balancer") && more) {
+            const char *m = argv[++i];
+            for (int k = 0; k < 6; k++) if (!strcmp(m, balancer_names[k])) balancer = (enum Balancer)k;
+        } else if (!strcmp(a, "--workload") && more) {
+            const char *w = argv[++i];
+            workload = (!strcmp(w, "navier") || !strcmp(w, "navier-stokes") || !strcmp(w, "ns")) ? WORKLOAD_NAVIER : WORKLOAD_HEAT;
+        } else if (!strcmp(a, "--steps") && more) num_steps = atoi(argv[++i]);
+        else if (!strcmp(a, "--substeps") && more) { substeps = atoi(argv[++i]); if (substeps < 1) substeps = 1; }
+        else if (!strcmp(a, "--alpha") && more) alpha_override = atof(argv[++i]);
+        else if (!strcmp(a, "--lock-alpha")) lock_alpha = 1;
+        else if (!strcmp(a, "--seed") && more) { seed = (unsigned)strtoul(argv[++i], NULL, 10); seed_given = 1; }
+        else if (!strcmp(a, "--zoltan-interval") && more) { zoltan_interval = atoi(argv[++i]); if (zoltan_interval < 1) zoltan_interval = 1; }
+        else if (!strcmp(a, "--blocks-per-side") && more) M = atoi(argv[++i]);
+        else if (!strcmp(a, "--block-cells") && more) { base_n = atoi(argv[++i]); base_n_given = 1; }
+        else if (!strcmp(a, "--max-level") && more) lmax = atoi(argv[++i]);
+        else if (!strcmp(a, "--error-limit") && more) err_limit = atof(argv[++i]);
+        else if (!strcmp(a, "--carbon-trace") && more) trace_path = argv[++i];
+        else if (!strcmp(a, "--validate") && more) validate = argv[++i];
+        else if (!strcmp(a, "--t-end") && more) val_t_end = atof(argv[++i]);
+        else if (!strcmp(a, "--hysteresis") && more) hysteresis = atoi(argv[++i]);
+        else if (!strcmp(a, "--error-budget") && more) err_budget = atof(argv[++i]);
+        else if (!strcmp(a, "--noise-gate") && more) g_noise_k = atof(argv[++i]);
+        else if (!strcmp(a, "--overlap") && more) g_overlap = atoi(argv[++i]) != 0;
+        else if (!strcmp(a, "--aggregate") && more) g_halo_aggregate = atoi(argv[++i]) != 0;
+        else if (!strcmp(a, "--fused-collectives") && more) g_fused = atoi(argv[++i]) != 0;
+        else if (!strcmp(a, "--learner") && more) {
+            const char *v = argv[++i];
+            g_learner = !strcmp(v, "ac") ? LEARNER_AC : (!strcmp(v, "model") ? LEARNER_MODEL : LEARNER_SELECT);
+        }
+        else if (!strcmp(a, "--ref-out") && more) ref_out = argv[++i];
+        else if (!strcmp(a, "--ref-in") && more) ref_in = argv[++i];
+        else if (!strcmp(a, "--ablation") && more) {
+            const char *v = argv[++i];
+            for (int q = 0; q < N_ABLATIONS; q++) if (!strcmp(v, ablation_names[q])) g_ablation = q;
+        }
+    }
+    const char *ve = getenv("SLHLB_VERBOSE");
+    g_verbose = (ve && atoi(ve) == 1);
+    const char *sd = getenv("SLHLB_SHADOW_DEBUG");
+    g_shadow_debug = (sd && atoi(sd) == 1);
+
+    if (validate) {
+        if (M <= 0) M = 4;
+        int n = base_n_given ? base_n : 32;               /* default validation grid 128x128 */
+        double t_end = val_t_end > 0 ? val_t_end : (!strcmp(validate, "ghia") ? 25.0 : 0.002);
+        int rc = run_validation(validate, M, n, t_end, rank, size);
+        MPI_Finalize();
+        return rc;
+    }
+
+    if (!seed_given) {
+        const char *se = getenv("SLHLB_SEED");
+        seed = se ? (unsigned)strtoul(se, NULL, 10) : (unsigned)time(NULL);
+    }
+    MPI_Bcast(&seed, 1, MPI_UNSIGNED, 0, MPI_COMM_WORLD);
+    srand(seed + 1000003u * (unsigned)rank);
+
+    /* Domain: about 3 blocks per rank on a square block grid. */
+    if (M <= 0) { M = (int)ceil(sqrt(3.0 * size)); if (M < 2) M = 2; }
+    Domain dom;
+    domain_init(&dom, M, base_n, lmax, workload, rank, size);
+    Block *blocks = calloc(MAX_LOCAL_BLOCKS, sizeof(Block));
+    if (domain_create_blocks(&dom, blocks, MAX_LOCAL_BLOCKS) < 0) {
+        if (rank == 0) fprintf(stderr, "ERROR: more than %d blocks per rank\n", MAX_LOCAL_BLOCKS);
+        MPI_Abort(MPI_COMM_WORLD, 2);
+    }
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) solver_init_block(&dom, &blocks[i]);
+    domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, NULL);
+    /* Characteristic scale for the error floor (D-038): lid speed for the
+       cavity; global RMS of the initial temperature for heat. */
+    if (workload == WORKLOAD_HEAT) {
+        double s2[2] = {0.0, 0.0}, g2[2];
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            Block *b = &blocks[i];
+            if (!b->active) continue;
+            for (int j = 1; j <= b->n; j++) for (int q = 1; q <= b->n; q++) s2[0] += FAT(b, 0, q, j) * FAT(b, 0, q, j);
+            s2[1] += (double)b->n * b->n;
+        }
+        MPI_Allreduce(s2, g2, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        solver_set_error_scale(g2[1] > 0 ? sqrt(g2[0] / g2[1]) : 1.0);
+    } else {
+        solver_set_error_scale(1.0);
+    }
+
+    CarbonTrace trace;
+    if (carbon_load(&trace, trace_path, rank) != 0) {
+        if (rank == 0) fprintf(stderr, "ERROR: cannot read carbon trace %s (real data required)\n", trace_path);
+        MPI_Abort(MPI_COMM_WORLD, 3);
+    }
+    /* Trace window per seed, spread over the whole trace (seeds 1000+trial
+       used to give neighbouring windows with the same grid conditions). Every
+       balancer of a trial sees the same window. */
+    int trace_offset = (int)((seed * 7919u) % (unsigned)trace.n);
+
+    if (rank == 0) {
+        printf("SL-HLB v6 | balancer=%-10s | workload=%-6s | ranks=%d | steps=%d | seed=%u\n",
+               balancer_names[balancer], workload_names[workload], size, num_steps, seed);
+        printf("  [domain] %dx%d blocks, %d cells/block at level 0, max level %d (finest grid %d^2)\n",
+               M, M, base_n, lmax, M * (base_n << lmax));
+        printf("  [carbon] %s: %d points, quartiles %.0f / %.0f / %.0f gCO2/kWh, start index %d\n",
+               trace_path, trace.n, trace.p25, trace.p50, trace.p75, trace_offset);
+        fflush(stdout);
+    }
+    init_topology(size, rank, node_comm);
+
+    EnergyMeter meter;
+    int rapl_domains = (node_rank == 0) ? energy_init(&meter) : 0;
+    double carbon_g = 0.0;
+
+    if (balancer == BALANCER_HYBRID_AI && rank == 0) {
+        if (g_learner == LEARNER_AC) ai_engine_init(RL_MODEL_PATH);
+        else if (g_learner == LEARNER_MODEL) calib_init(CALIB_STATE_PATH, CALIB_EXPLORE);
+    }
+    if (balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_SELECT)    /* collective */
+        select_init(rank, SELECT_STATE_PATH, workload, size, M, g_net_bw > 30e6);   /* fast/slow network */
+
+    PerfState ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.alpha = 1.0; ps.alpha_min = 1.0; ps.alpha_max = 3.5; ps.err_limit = err_limit;
+    ps.budget_factor = 1.0;
+    g_load_var = calloc(size, sizeof(double));
+    int imb_streak = 0;
+    if (alpha_override > 0.0) {
+        ps.alpha = alpha_override;
+        if (lock_alpha) { ps.alpha_min = ps.alpha_max = alpha_override; ps.alpha_locked = 1; }
+    }
+
+    double heat_initial = 0.0, heat_injected = 0.0;
+    if (workload == WORKLOAD_HEAT)
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) heat_initial += heat_total(&dom, &blocks[i]);
+
+    FILE *telemetry = NULL;
+    if (rank == 0) {
+        mkdir("results", 0755);
+        telemetry = fopen("results/telemetry.csv", "w");
+        if (telemetry) fprintf(telemetry, "step,carbon_intensity,state,alpha,approx_err,migrations,approximations,max_cells\n");
+    }
+
+    RankInfo *info = malloc((size_t)size * sizeof(RankInfo));
+    double *ext = malloc((size_t)size * EXT * sizeof(double));
+    long gathered_migrations = 0;
+    int *nblocks_int = malloc((size_t)size * sizeof(int));
+    double *pressures = malloc((size_t)size * sizeof(double));
+    double *block_time = calloc(MAX_LOCAL_BLOCKS, sizeof(double));
+    ZoltanContext *zctx = NULL;
+    if (balancer == BALANCER_ZOLTAN && zoltan_available())
+        if (zoltan_context_create(&zctx, rank, size) != 0) zctx = NULL;
+
+    double wall_start = 0.0, cycle_mark = MPI_Wtime(), ci_sum = 0.0;
+    int ci_steps = 0, warmup_migrations = 0;
+    SolverStats sstats = {0.0, 0.0};
+
+    for (int step = 0; step < num_steps; step++) {
+        if (!g_fused || step == WARMUP_STEPS) MPI_Barrier(MPI_COMM_WORLD);   /* fused: only to align the timer */
+        if (step == WARMUP_STEPS) {
+            wall_start = MPI_Wtime();
+            warmup_migrations = ps.migrations;
+            ps.compute_time = ps.comm_time = ps.shadow_time = ps.cell_updates = 0.0;
+            ps.halo_bytes = ps.total_bytes = ps.approx_block_steps = 0.0;
+            ps.migrations = ps.approximations = 0;
+            ps.approx_refused = ps.approx_reverts = ps.budget_restores = 0; ps.err_over_limit = 0.0;
+            ps.apx_band[0] = ps.apx_band[1] = ps.apx_band[2] = 0.0;
+            ps.carbon_held = 0;
+            g_gated = 0;
+            g_halo_messages = 0;
+            ps.err_sum = ps.err_max = 0.0; ps.err_samples = 0;
+            sstats.cells = sstats.residual_sum = 0.0;
+            if (rapl_domains > 0) energy_reset(&meter);
+            carbon_g = 0.0;
+        }
+
+        /* --- perturbation event (scenario input, decomposition-independent) */
+        if (step > 0 && step % INJECT_INTERVAL == 0) {
+            int id = event_block(step / INJECT_INTERVAL, dom.nb);
+            int li = local_index_of(blocks, MAX_LOCAL_BLOCKS, id);
+            if (li >= 0) {
+                double before = workload == WORKLOAD_HEAT ? heat_total(&dom, &blocks[li]) : 0.0;
+                solver_inject_event(&dom, &blocks[li]);
+                if (workload == WORKLOAD_HEAT) heat_injected += heat_total(&dom, &blocks[li]) - before;
+                if (blocks[li].fine0) {          /* keep the saved fine reference in step (D-041) */
+                    Block fb = blocks[li];
+                    fb.f = blocks[li].fine0; fb.n = blocks[li].fine0_n;
+                    solver_inject_event(&dom, &fb);
+                }
+            }
+        }
+
+        /* --- PDE sub-steps (measured per block) */
+        double dt = solver_dt(&dom, max_res(&dom));
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) block_time[i] = 0.0;
+        double cells_before = sstats.cells;
+        for (int s = 0; s < substeps; s++)
+            solve_substep(&dom, blocks, dt, &ps, block_time,
+                          s != 0 ? 0 : (step % SHADOW_INTERVAL == 0 ? 2 : 1), &sstats);
+        ps.cell_updates += sstats.cells - cells_before;
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            if (!blocks[i].active) continue;
+            ps.compute_time += block_time[i];
+            Block *bb = &blocks[i];
+            if (bb->cost_ema > 0.0) {
+                double dv = block_time[i] - bb->cost_ema;           /* deviation from the previous mean */
+                bb->cost_var = (1.0 - COST_VAR_BETA) * (bb->cost_var + COST_VAR_BETA * dv * dv);
+                bb->cost_ema = 0.5 * bb->cost_ema + 0.5 * block_time[i];
+            } else {
+                bb->cost_ema = block_time[i];
+            }
+        }
+
+        /* --- AMR on measured gradients (approx blocks keep their level) */
+        double thr = solver_refine_threshold(&dom);
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            Block *b = &blocks[i];
+            if (!b->active || b->approx) continue;
+            double ind = solver_indicator(&dom, b);
+            int old_n = b->n;
+            if (ind > thr && b->level < dom.lmax) b->level++;
+            else if (ind < thr / 8.0 && b->level > 0) b->level--;
+            else continue;
+            block_apply_resolution(&dom, b);
+            b->cost_ema *= ((double)b->n * b->n) / ((double)old_n * old_n);   /* until re-measured */
+        }
+
+        /* --- accumulated-error budget (D-046): every step a block is coarse it
+               adds its latest measured per-step error; once the sum exceeds
+               --error-budget the block returns to full resolution for the rest
+               of the run. Final accuracy follows time spent coarse, which a
+               per-step limit cannot bound. */
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            Block *b = &blocks[i];
+            if (!b->active || !b->approx || !b->err_measured) continue;
+            b->err_acc += b->err_last;
+            /* Forced restore at a fixed cap; the carbon factor only decides which
+               blocks may START an approximation (pick_costliest), so a drifting
+               intensity does not make blocks flip between coarse and fine. */
+            double cap = err_budget * (ps.carbon_budget ? BUDGET_FACTOR_DIRTY : 1.0);
+            if (err_budget > 0.0 && g_ablation != ABL_NOGUARD && b->err_acc > cap) {
+                b->approx = 0; b->err_measured = 0;                      /* budget spent for now */
+                block_apply_resolution(&dom, b);
+                b->cost_ema /= APPROX_COST_RATIO;                        /* until re-measured */
+                ps.budget_restores++;
+            }
+        }
+
+        /* --- hard error limit (D-036): a block whose measured error exceeds
+               the limit returns to full resolution and may not be approximated
+               again for APPROX_BAN_STEPS steps. */
+        if (err_limit > 0.0 && g_ablation != ABL_NOGUARD)
+            for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+                Block *b = &blocks[i];
+                if (!b->active || !b->approx || !b->err_measured || b->err_last <= err_limit) continue;
+                b->approx = 0; b->err_measured = 0;
+                b->approx_ban_until = step + APPROX_BAN_STEPS;
+                block_apply_resolution(&dom, b);
+                b->cost_ema /= APPROX_COST_RATIO;                        /* until re-measured */
+                ps.approx_reverts++;
+            }
+
+        /* --- measured error of approximate blocks this step (rank 0) */
+        double now = MPI_Wtime(), cycle_t = now - cycle_mark;
+        cycle_mark = now;
+
+        /* --- measured per-rank load */
+        RankInfo mine = {0.0, 0.0, 0.0, 0.0, 0.0, ps.mig_step, 0.0};  /* moves of the previous step */
+        ps.mig_step = 0.0;
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            if (!blocks[i].active) continue;
+            mine.load += blocks[i].cost_ema; mine.nblocks += 1.0; mine.load_var += blocks[i].cost_var;
+            double nfull = (double)block_req_n(&dom, &blocks[i]);              /* full-resolution work */
+            mine.equiv += nfull * nfull * substeps;
+            mine.bytes += block_payload_bytes(&blocks[i]);
+            if (blocks[i].n > mine.max_n) mine.max_n = blocks[i].n;
+        }
+        if (g_fused) {
+            double my[EXT] = {mine.load, mine.nblocks, mine.bytes, mine.max_n,
+                              ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv};
+            MPI_Allgather(my, EXT, MPI_DOUBLE, ext, EXT, MPI_DOUBLE, MPI_COMM_WORLD);
+            double es = 0.0, en = 0.0;
+            gathered_migrations = 0;
+            for (int r = 0; r < size; r++) {
+                info[r].load = ext[r * EXT]; info[r].nblocks = ext[r * EXT + 1];
+                info[r].bytes = ext[r * EXT + 2]; info[r].max_n = ext[r * EXT + 3]; info[r].load_var = ext[r * EXT + 8]; info[r].mig_time = ext[r * EXT + 9]; info[r].equiv = ext[r * EXT + 10];
+                es += ext[r * EXT + 4]; en += ext[r * EXT + 5]; gathered_migrations += (long)ext[r * EXT + 6];
+            }
+            if (en > 0) ps.err_est = es / en;
+            cycle_t = ext[7];              /* rank 0's cycle time: identical alpha on every rank */
+        } else {
+            double el[2] = {ps.err_sum, (double)ps.err_samples}, eg[2] = {0, 0};
+            MPI_Reduce(el, eg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+            if (rank == 0 && eg[1] > 0) ps.err_est = eg[0] / eg[1];
+            MPI_Allgather(&mine, 7, MPI_DOUBLE, info, 7, MPI_DOUBLE, MPI_COMM_WORLD);
+            if (balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_SELECT)
+                MPI_Bcast(&cycle_t, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);       /* same selector input everywhere */
+        }
+        double total_p = 0.0;
+        for (int r = 0; r < size; r++) { pressures[r] = info[r].load; nblocks_int[r] = (int)info[r].nblocks; total_p += pressures[r]; }
+        double avg_p = total_p / size;
+        for (int r = 0; r < size; r++) g_load_var[r] = info[r].load_var;   /* measured timing noise (D-053) */
+
+        /* Approximate blocks return to full resolution once the rank is no longer hot. */
+        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && pressures[rank] < avg_p * 0.9)
+            for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
+                if (blocks[i].active && blocks[i].approx) { blocks[i].approx = 0; blocks[i].err_measured = 0; block_apply_resolution(&dom, &blocks[i]); }
+
+        /* --- feedback loop, real carbon trace, measured energy */
+        double ci = carbon_at(&trace, trace_offset + step);
+        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && step > 0) tune_alpha(&ps, cycle_t - ps.t_prev);
+        ps.t_prev = cycle_t;
+        apply_carbon_policy(&ps, &trace, ci, balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI);
+        if (step >= WARMUP_STEPS) { ps.budget_factor_sum += ps.budget_factor; ps.budget_factor_n++; ps.band_steps[ps.carbon_band] += 1.0; }
+        g_budget_now = (err_budget > 0.0 && g_ablation != ABL_NOGUARD) ? err_budget * ps.budget_factor : 0.0;
+        if (step >= WARMUP_STEPS) {
+            ci_sum += ci; ci_steps++;
+            if (rapl_domains > 0) carbon_g += energy_sample(&meter) * ci / 3.6e6;
+        }
+
+        /* --- online learning (hybrid-ai, master node) */
+        if (balancer == BALANCER_HYBRID_AI && rank == 0 && g_learner == LEARNER_MODEL) {
+            double pmax = 0.0, mmax = 0.0;
+            for (int r = 0; r < size; r++) {
+                if (info[r].load > pmax) pmax = info[r].load;
+                if (info[r].mig_time > mmax) mmax = info[r].mig_time;
+            }
+            calib_observe(step, pmax, mmax);       /* measured outcomes of earlier actions */
+        }
+        if (balancer == BALANCER_HYBRID_AI && rank == 0 && g_learner == LEARNER_AC) {
+            ai_report_outcome(cycle_t, ps.err_limit > 0 ? ps.err_est / ps.err_limit : 0.0);
+            if (step > 0 && step % 20 == 0) {
+                ps.online_train_triggers++;
+                printf("  [Online Learning] Step %d: triggering online trainer\n", step);
+                fflush(stdout);
+                int rc = system("PY=venv/bin/python3; [ -x \"$PY\" ] || PY=python3; "
+                                "(flock -n results/.online_trainer.lock nice -n 19 \"$PY\" scripts/online_trainer.py "
+                                ">> results/online_trainer.log 2>&1 &)");
+                (void)rc;
+            }
+            if (step > 0 && step % 5 == 0) ps.onnx_reloads += ai_engine_reload(RL_MODEL_PATH);
+        }
+
+        /* --- hysteresis (D-043): migration balancers (greedy, diffusion, Zoltan,
+               proposed's migrations) act only on an imbalance that has lasted
+               `hysteresis` consecutive cycles; the streak restarts after a move.
+               Every rank computes the same streak from the same gathered loads. */
+        {
+            double pmax = 0.0, th = IMBALANCE_THRESH;
+            for (int r = 0; r < size; r++) if (pressures[r] > pmax) pmax = pressures[r];
+            if (size >= HIGH_RANK_THRESH) th = IMBALANCE_THRESH / log2((double)size + 1.0);
+            imb_streak = (avg_p > 0.0 && pmax > avg_p * (1.0 + th)) ? imb_streak + 1 : 0;
+        }
+        int persist_ok = (hysteresis <= 1) || (imb_streak >= hysteresis);
+
+        /* --- decision: list of moves + optional approximation (same order on all ranks) */
+        MigrationPair plan[MAX_PLAN];
+        int nplan = 0, approx_src = -1, zoltan_idx = -1, strategy = STRAT_NONE;
+        /* SL-HLB-RL strategy selection (D-058): the selected arm decides which
+           balancer runs this step; identical on every rank. */
+        int bal_eff = balancer, abl_saved = g_ablation;
+        if (balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_SELECT) {
+            double equiv = 0.0;
+            for (int r = 0; r < size; r++) equiv += info[r].equiv;
+            int arm = (step >= WARMUP_STEPS) ? select_step(step, cycle_t, equiv) : select_run_arm();
+            switch (arm) {
+                case ARM_MIGONLY:   bal_eff = BALANCER_PROPOSED; g_ablation = ABL_MIGONLY; break;
+                case ARM_APXONLY:   bal_eff = BALANCER_PROPOSED; g_ablation = ABL_APXONLY; break;
+                case ARM_DIFFUSION: bal_eff = BALANCER_DIFFUSION; break;
+                case ARM_GREEDY:    bal_eff = BALANCER_GREEDY; break;
+                case ARM_NONE:      bal_eff = BALANCER_BASELINE; break;
+                default:            bal_eff = BALANCER_PROPOSED; break;
+            }
+        }
+        if (balancer == BALANCER_ZOLTAN && zctx) {
+            if (step % zoltan_interval == 0 && !persist_ok && imb_streak > 0) ps.deferred++;
+            if (step % zoltan_interval == 0 && persist_ok) {
+                int cnt = 0;
+                for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) cnt++;
+                int n = cnt > 0 ? cnt : 1, k = 0;
+                int *gids = malloc(n * sizeof(int)), *dest = malloc(n * sizeof(int)), *perm = malloc(n * sizeof(int)), *lidx = malloc(n * sizeof(int));
+                double *xs = malloc(n * sizeof(double)), *ys = malloc(n * sizeof(double)), *ws = malloc(n * sizeof(double));
+                for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) {
+                    gids[k] = blocks[i].id; xs[k] = (blocks[i].bx + 0.5) / M; ys[k] = (blocks[i].by + 0.5) / M;
+                    ws[k] = blocks[i].cost_ema > 0 ? blocks[i].cost_ema : 1e-6; lidx[k] = i; k++;
+                }
+                struct { double w; int r; } my = {0.0, rank}, best;
+                int my_dest = -1;
+                if (zoltan_partition_from_arrays(zctx, gids, xs, ys, ws, cnt, dest, perm) == 0)
+                    for (int q = 0; q < cnt; q++)
+                        if (dest[q] != rank && dest[q] >= 0 && dest[q] < size && blocks[lidx[q]].locked_until <= step && ws[q] > my.w) {
+                            my.w = ws[q]; my_dest = dest[q]; zoltan_idx = lidx[q];
+                        }
+                MPI_Allreduce(&my, &best, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+                if (best.w > 0.0) {
+                    int zd = (rank == best.r) ? my_dest : -1;
+                    MPI_Bcast(&zd, 1, MPI_INT, best.r, MPI_COMM_WORLD);
+                    plan[0].src = best.r; plan[0].dest = zd; nplan = 1;
+                }
+                if (rank != best.r) zoltan_idx = -1;
+                free(gids); free(dest); free(perm); free(lidx); free(xs); free(ys); free(ws);
+            }
+        } else if (bal_eff != BALANCER_BASELINE) {
+            int msg[3 + 2 * MAX_PLAN];
+            int replicate = g_fused && bal_eff != BALANCER_HYBRID_AI;    /* same inputs on every rank */
+            if (rank == 0 || replicate) {
+                if (bal_eff == BALANCER_GREEDY || bal_eff == BALANCER_DIFFUSION) {
+                    if (!persist_ok) { if (imb_streak > 0) ps.deferred++; }
+                    else if (bal_eff == BALANCER_GREEDY) nplan = greedy_plan(pressures, nblocks_int, size, plan, MAX_PLAN);
+                    else nplan = diffusion_plan(pressures, nblocks_int, size, plan, MAX_PLAN);
+                }
+                else if (bal_eff == BALANCER_PROPOSED) {
+                    PlanEval pe;
+                    evaluate_plans(info, size, ps.alpha, ci, &trace, &pe);
+                    strategy = choose_proposed(&pe);
+                    if (g_verbose && rank == 0)
+                        printf("  [plans] step %d persist=%d imb=%d hot=%d avg=%.2e | greedy n=%d net=%.2e g=%d | diff n=%d net=%.2e g=%d"
+                               " | single net=%.2e g=%d | apx gain=%.2e benefit=%.2e | -> %s\n",
+                               step, g_persist, pe.imbalanced, pe.hot, pe.avg, pe.nmv[0], pe.net[0], pe.gated[0], pe.nmv[1],
+                               pe.net[1], pe.gated[1], pe.net[2], pe.gated[2], pe.gain[STRAT_APPROX], pe.apx_benefit,
+                               strat_names[strategy]);
+                    if (strategy <= STRAT_SINGLE) {
+                        if (persist_ok) {
+                            nplan = pe.nmv[strategy];
+                            for (int k = 0; k < nplan; k++) plan[k] = pe.mv[strategy][k];
+                        } else { ps.deferred++; strategy = STRAT_NONE; }
+                    } else if (strategy == STRAT_APPROX) {
+                        /* D-048: no new approximation while the grid is clean */
+                        if (ps.carbon_band == 0 && g_ablation != ABL_NOCARBON && g_ablation != ABL_OLDCARBON) {
+                            ps.carbon_held++; strategy = STRAT_NONE;
+                        } else approx_src = pe.hot;
+                    }
+                } else if (bal_eff == BALANCER_HYBRID_AI) {
+                    int hot = 0;
+                    for (int r = 1; r < size; r++) if (pressures[r] > pressures[hot]) hot = r;
+                    double thresh = IMBALANCE_THRESH;
+                    if (size >= HIGH_RANK_THRESH) thresh = IMBALANCE_THRESH / log2((double)size + 1.0);
+                    if (pressures[hot] > avg_p * (1.0 + thresh) || ps.state == 2) {
+                        double nb = info[hot].nblocks > 0 ? info[hot].nblocks : 1.0;
+                        double transfer = g_net_lat + (info[hot].bytes / nb) / g_net_bw;
+                        PlanEval pe;
+                        evaluate_plans(info, size, ps.alpha, ci, &trace, &pe);
+                        double st[RL_STATE_DIM];
+                        rl_state(&pe, pressures[hot] / (avg_p > 0 ? avg_p : 1.0), transfer,
+                                 ps.err_limit > 0 ? ps.err_est / ps.err_limit : 0.0,
+                                 info[hot].max_n / (double)(base_n << lmax), st);
+                        int action;
+                        if (g_learner == LEARNER_MODEL) {
+                            /* decide with the cost model corrected by the learned
+                               calibration (UCB on the gain ratios) */
+                            PlanEval pc = pe;
+                            double fc = calib_factor(CALIB_COST, st, 0);
+                            for (int s = STRAT_GREEDY; s <= STRAT_SINGLE; s++) {
+                                if (pe.nmv[s] <= 0) continue;
+                                pc.gain[s] = pe.gain[s] * calib_factor(s, st, 1);
+                                pc.net[s] = MIGRATION_HORIZON * pc.gain[s] - pe.cost[s] * fc;
+                                pc.gated[s] = pc.gain[s] <= pe.noise[s];
+                            }
+                            double fa = calib_factor(STRAT_APPROX, st, 1);
+                            pc.gain[STRAT_APPROX] = pe.gain[STRAT_APPROX] * fa;
+                            pc.apx_benefit = pe.apx_benefit * fa;
+                            pc.gated[STRAT_APPROX] = pc.gain[STRAT_APPROX] <= pe.noise[STRAT_APPROX];
+                            action = choose_proposed(&pc);
+                            calib_record(step, action <= STRAT_APPROX ? action : -1, st,
+                                         action <= STRAT_APPROX ? pe.gain[action] : 0.0,
+                                         action <= STRAT_SINGLE ? pe.cost[action] : 0.0, info[pe.hot].load);
+                        } else {
+                            action = ai_get_action(st);   /* 0 greedy, 1 diffusion, 2 single, 3 approx, 4 none */
+                            /* Guided exploration (D-054): sometimes execute the analytic
+                               engine's choice, so the policy learns from good actions
+                               early; the probability decays with online updates. */
+                            if ((double)rand() / RAND_MAX < ai_guidance_eps()) {
+                                action = choose_proposed(&pe);
+                                ai_override_action(action);
+                                ps.rl_guided++;
+                            }
+                        }
+                        strategy = action;
+                        if ((action == STRAT_GREEDY || action == STRAT_DIFFUSION) && pe.nmv[action] > 0) {
+                            ps.act_mig++;
+                            nplan = pe.nmv[action];
+                            for (int k = 0; k < nplan; k++) plan[k] = pe.mv[action][k];
+                        } else if (action == STRAT_GREEDY || action == STRAT_DIFFUSION) {
+                            ps.act_none++; strategy = STRAT_NONE;           /* empty plan */
+                        } else if (action == STRAT_SINGLE) {
+                            ps.act_mig++;
+                            /* Placement-aware target: the least-loaded rank on the hot
+                               rank's node if it is below average (shared memory),
+                               otherwise the least-loaded rank anywhere. */
+                            int cold = (hot == 0) ? 1 : 0, local = -1;
+                            for (int r = 0; r < size; r++) {
+                                if (r == hot) continue;
+                                if (pressures[r] < pressures[cold]) cold = r;
+                                if (node_of[r] == node_of[hot] && (local < 0 || pressures[r] < pressures[local])) local = r;
+                            }
+                            if (local >= 0 && pressures[local] < avg_p) { cold = local; ps.act_mig_local++; }
+                            if (size > 1) { plan[0].src = hot; plan[0].dest = cold; nplan = 1; }
+                        } else if (action == STRAT_APPROX) { ps.act_apx++; approx_src = hot; }
+                        else ps.act_none++;
+                    }
+                }
+                msg[0] = nplan; msg[1] = approx_src; msg[2] = strategy;
+                for (int k = 0; k < nplan; k++) { msg[3 + 2 * k] = plan[k].src; msg[4 + 2 * k] = plan[k].dest; }
+            }
+            if (!replicate) MPI_Bcast(msg, 3 + 2 * MAX_PLAN, MPI_INT, 0, MPI_COMM_WORLD);
+            nplan = msg[0]; approx_src = msg[1]; strategy = msg[2];
+            for (int k = 0; k < nplan; k++) { plan[k].src = msg[3 + 2 * k]; plan[k].dest = msg[4 + 2 * k]; }
+            if (bal_eff == BALANCER_PROPOSED || bal_eff == BALANCER_HYBRID_AI) ps.strat[strategy]++;
+        }
+
+        g_ablation = abl_saved;
+
+        /* --- execution */
+        for (int k = 0; k < nplan; k++) {
+            int idx = -1;
+            if (rank == plan[k].src) {
+                if (zoltan_idx >= 0) idx = zoltan_idx;
+                else if (bal_eff == BALANCER_PROPOSED && strategy == STRAT_SINGLE) idx = pick_hilbert_outlier(&dom, blocks, step);
+                else idx = pick_costliest(blocks, step, 0);
+            }
+            migrate_block(blocks, plan[k].src, plan[k].dest, idx, step, &ps, rank);
+        }
+        int applied = 0;
+        if (approx_src >= 0) {
+            if (rank == approx_src) {
+                int idx = pick_costliest(blocks, step, 1);
+                if (idx >= 0 && (block_req_n(&dom, &blocks[idx]) / 2) >= 4) {
+                    Block *ab = &blocks[idx];
+                    size_t cnt = (size_t)ab->nf * FSTRIDE(ab->n) * FSTRIDE(ab->n);
+                    free(ab->fine0);
+                    ab->fine0 = malloc(cnt * sizeof(double));       /* exact first-step reference */
+                    if (ab->fine0) { memcpy(ab->fine0, ab->f, cnt * sizeof(double)); ab->fine0_n = ab->n; }
+                    ab->approx = 1; ab->err_measured = 0;
+                    block_apply_resolution(&dom, ab);
+                    blocks[idx].cost_ema *= APPROX_COST_RATIO;               /* until re-measured */
+                    applied = 1;
+                }
+            }
+            if (!g_fused) MPI_Bcast(&applied, 1, MPI_INT, approx_src, MPI_COMM_WORLD);
+        }
+        if (nplan > 0) imb_streak = 0;
+        domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, g_fused ? &applied : NULL);
+        if (approx_src >= 0) { if (applied) ps.approximations++; else ps.approx_refused++; }
+
+        /* --- telemetry */
+        long sc[2] = {ps.migrations, ps.approximations}, gsc[2] = {gathered_migrations, 0};
+        if (!g_fused) MPI_Reduce(sc, gsc, 2, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);   /* fused: count from this step's allgather */
+        if (rank == 0 && step % 5 == 0) {
+            const char *states[] = {"NORMAL", "APPROX", "CARBON-THRIFT"};
+            printf("  [step %3d] ci=%3.0f state=%-13s alpha=%.2f err=%.2e mig=%ld approx=%ld finest=%d\n",
+                   step, ci, states[ps.state], ps.alpha, ps.err_est, gsc[0], (long)ps.approximations, max_res(&dom));
+            fflush(stdout);
+            if (telemetry) {
+                fprintf(telemetry, "%d,%.0f,%d,%.3f,%.4e,%ld,%d,%d\n", step, ci, ps.state, ps.alpha, ps.err_est, gsc[0], ps.approximations, max_res(&dom));
+                fflush(telemetry);
+            }
+        }
+    }
+
+    double wall_time = MPI_Wtime() - wall_start;
+
+    /* ---------------------------------------------------- final physics diagnostics */
+    domain_exchange(&dom, blocks, MAX_LOCAL_BLOCKS, dom.nf, 0);
+    double div_s = 0.0, div_c = 0.0, heat_now = 0.0;
+    int max_level = 0, refined = 0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        if (!blocks[i].active) continue;
+        if (workload == WORKLOAD_NAVIER) ns_divergence(&dom, &blocks[i], &div_s, &div_c);
+        else heat_now += heat_total(&dom, &blocks[i]);
+        if (blocks[i].level > max_level) max_level = blocks[i].level;
+        if (blocks[i].level > 0) refined++;
+    }
+
+    if (balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_SELECT) select_finish(rank, SELECT_STATE_PATH);
+
+    /* ---------------------------------------------------- reductions */
+    double loc_d[16] = {ps.compute_time, ps.comm_time, ps.shadow_time, ps.cell_updates, ps.halo_bytes, ps.total_bytes,
+                        ps.approx_block_steps, ps.err_sum, (double)ps.err_samples, sstats.residual_sum, sstats.cells,
+                        div_s, div_c, heat_now, heat_initial, heat_injected};
+    double glob_d[16];
+    MPI_Reduce(loc_d, glob_d, 16, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double emax = 0.0;
+    MPI_Reduce(&ps.err_max, &emax, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double lim_loc[3] = {(double)ps.approx_reverts, ps.err_over_limit, (double)ps.budget_restores}, lim_glob[3];
+    MPI_Reduce(lim_loc, lim_glob, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double acc_loc[2] = {0.0, 0.0}, acc_glob[2];               /* max and sum of err_acc */
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) {
+        if (blocks[i].err_acc > acc_loc[0]) acc_loc[0] = blocks[i].err_acc;
+        acc_loc[1] += blocks[i].err_acc;
+    }
+    MPI_Reduce(&acc_loc[0], &acc_glob[0], 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&acc_loc[1], &acc_glob[1], 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double band_glob[3] = {0.0, 0.0, 0.0};
+    MPI_Reduce(ps.apx_band, band_glob, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    long halo_msgs = 0;
+    MPI_Reduce(&g_halo_messages, &halo_msgs, 1, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    int loc_i[4] = {ps.migrations, warmup_migrations, refined, rapl_domains > 0 ? 1 : 0}, glob_i[4];
+    MPI_Reduce(loc_i, glob_i, 4, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    int gmax_level = 0;
+    MPI_Reduce(&max_level, &gmax_level, 1, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
+    double e_loc[5] = {0, 0, 0, carbon_g, (rapl_domains > 0 && energy_has_psys(&meter)) ? 1.0 : 0.0}, e_glob[5];
+    if (rapl_domains > 0) { e_loc[0] = meter.acc_j[0]; e_loc[1] = meter.acc_j[1]; e_loc[2] = meter.acc_j[2]; }
+    MPI_Reduce(e_loc, e_glob, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    /* End-to-end accuracy against a full-resolution reference run (D-044). */
+    const char *ref_status = "none";
+    double fin_l2 = 0.0, fin_linf = 0.0;
+    if (ref_out || ref_in) {
+        int c = base_n / 2 < 4 ? 4 : base_n / 2, nfc = (workload == WORKLOAD_NAVIER) ? 2 : 1;
+        double *g = final_fields(&dom, blocks, rank, size, c, nfc);
+        if (rank == 0 && g) {
+            size_t total = (size_t)dom.nb * nfc * c * c;
+            int hdr[4] = {0x534C5246, M, c, nfc};
+            if (ref_out) {
+                FILE *f = fopen(ref_out, "wb");
+                if (f && fwrite(hdr, sizeof(int), 4, f) == 4 && fwrite(g, sizeof(double), total, f) == total) ref_status = "written";
+                else ref_status = "write-failed";
+                if (f) fclose(f);
+            }
+            if (ref_in) {
+                FILE *f = fopen(ref_in, "rb");
+                int rh[4] = {0, 0, 0, 0};
+                double *ref = malloc(total * sizeof(double));
+                if (!f) ref_status = "missing";
+                else if (fread(rh, sizeof(int), 4, f) != 4 || memcmp(rh, hdr, sizeof(hdr)) != 0) ref_status = "mismatch";
+                else if (!ref || fread(ref, sizeof(double), total, f) != total) ref_status = "short";
+                else {
+                    double num = 0.0, den = 0.0, dmax = 0.0, rmax = 0.0;
+                    for (size_t q = 0; q < total; q++) {
+                        double e = g[q] - ref[q];
+                        num += e * e; den += ref[q] * ref[q];
+                        if (fabs(e) > dmax) dmax = fabs(e);
+                        if (fabs(ref[q]) > rmax) rmax = fabs(ref[q]);
+                    }
+                    fin_l2 = den > 0.0 ? sqrt(num / den) : 0.0;
+                    fin_linf = rmax > 0.0 ? dmax / rmax : 0.0;
+                    ref_status = "ok";
+                }
+                if (f) fclose(f);
+                free(ref);
+            }
+        }
+        free(g);
+    }
+
+    if (rank == 0) {
+        double ci_mean = ci_steps > 0 ? ci_sum / ci_steps : 0.0;
+        printf("\n=== SL-HLB v6 RESULTS (%s | %s | %d ranks) ===\n", balancer_names[balancer], workload_names[workload], size);
+        printf("METRIC_WALL_TIME: %.6f\n", wall_time);
+        printf("METRIC_CELL_UPDATES: %.0f\n", glob_d[3]);
+        printf("METRIC_THROUGHPUT: %.2f cells/sec\n", wall_time > 0 ? glob_d[3] / wall_time : 0.0);
+        printf("METRIC_AVG_CPU_UTIL: %.2f%%\n", wall_time > 0 ? glob_d[0] / (wall_time * size) * 100.0 : 0.0);
+        printf("METRIC_COMPUTE_TIME: %.6f\n", glob_d[0]);
+        printf("METRIC_COMM_TIME: %.6f\n", glob_d[1]);
+        printf("METRIC_SHADOW_TIME: %.6f\n", glob_d[2]);
+        printf("METRIC_HALO_BYTES: %.0f\n", glob_d[4]);
+        printf("METRIC_TOTAL_BYTES: %.0f\n", glob_d[5]);
+        printf("METRIC_MIGRATIONS: %d\n", glob_i[0]);
+        printf("METRIC_MIGRATIONS_WARMUP: %d\n", glob_i[1]);
+        printf("METRIC_APPROXIMATIONS: %d\n", ps.approximations);
+        printf("METRIC_APPROX_BLOCK_STEPS: %.0f\n", glob_d[6]);
+        printf("METRIC_APPROX_ERROR_MEAN: %.6e\n", glob_d[8] > 0 ? glob_d[7] / glob_d[8] : 0.0);
+        printf("METRIC_APPROX_ERROR_MAX: %.6e\n", emax);
+        printf("METRIC_APPROX_ERROR_SAMPLES: %.0f\n", glob_d[8]);
+        printf("METRIC_ERROR_LIMIT: %.4f\n", err_limit);
+        printf("METRIC_ERROR_BUDGET: %.4f\n", err_budget);
+        printf("METRIC_BUDGET_RESTORES: %.0f\n", lim_glob[2]);
+        printf("METRIC_ERR_ACC_MAX: %.6e\n", acc_glob[0]);
+        printf("METRIC_ERR_ACC_SUM: %.6e\n", acc_glob[1]);
+        printf("METRIC_BUDGET_FACTOR_MEAN: %.4f\n", ps.budget_factor_n > 0 ? ps.budget_factor_sum / ps.budget_factor_n : 1.0);
+        printf("METRIC_APPROX_BLOCK_STEPS_CLEAN: %.0f\n", band_glob[0]);
+        printf("METRIC_APPROX_BLOCK_STEPS_MID: %.0f\n", band_glob[1]);
+        printf("METRIC_APPROX_BLOCK_STEPS_DIRTY: %.0f\n", band_glob[2]);
+        printf("METRIC_CARBON_STEPS_CLEAN: %.0f\n", ps.band_steps[0]);
+        printf("METRIC_CARBON_STEPS_MID: %.0f\n", ps.band_steps[1]);
+        printf("METRIC_CARBON_STEPS_DIRTY: %.0f\n", ps.band_steps[2]);
+        printf("METRIC_APPROX_CARBON_HELD: %ld\n", ps.carbon_held);
+        printf("METRIC_NOISE_GATE: %.2f\n", g_noise_k);
+        printf("METRIC_NOISE_GATED: %ld\n", g_gated);
+        printf("METRIC_APPROX_REFUSED: %d\n", ps.approx_refused);
+        printf("METRIC_APPROX_REVERTS: %.0f\n", lim_glob[0]);
+        printf("METRIC_APPROX_ERROR_OVER_LIMIT: %.0f\n", lim_glob[1]);
+        printf("METRIC_MAX_LEVEL: %d\n", gmax_level);
+        printf("METRIC_BLOCKS_REFINED: %d\n", glob_i[2]);
+        if (workload == WORKLOAD_NAVIER) {
+            printf("METRIC_WORKLOAD_DIVERGENCE: %.6e\n", glob_d[12] > 0 ? glob_d[11] / glob_d[12] : 0.0);
+            printf("METRIC_WORKLOAD_RESIDUAL: %.6e\n", glob_d[10] > 0 ? glob_d[9] / glob_d[10] : 0.0);
+        } else {
+            double expect = glob_d[14] + glob_d[15];
+            printf("METRIC_HEAT_TOTAL: %.6f\n", glob_d[13]);
+            printf("METRIC_HEAT_INJECTED: %.6f\n", glob_d[15]);
+            printf("METRIC_HEAT_CONSERVATION_ERR: %.6e\n", expect > 0 ? fabs(glob_d[13] - expect) / expect : 0.0);
+        }
+        printf("METRIC_STATE_CHANGES: %d\n", ps.state_changes);
+        printf("METRIC_CARBON_THRIFT_STEPS: %d\n", ps.carbon_thrift_steps);
+        printf("METRIC_ALPHA_FINAL: %.6f\n", ps.alpha);
+        printf("METRIC_ALPHA_MIN: %.6f\n", ps.alpha_min);
+        printf("METRIC_ALPHA_MAX: %.6f\n", ps.alpha_max);
+        printf("METRIC_REAL_RAPL_ENERGY_JOULES: %.4f\n", e_glob[0]);
+        printf("METRIC_RAPL_DRAM_JOULES: %.4f\n", e_glob[1]);
+        printf("METRIC_RAPL_PSYS_JOULES: %.4f\n", e_glob[2]);
+        printf("METRIC_REAL_RAPL_POWER_WATTS: %.2f\n", wall_time > 0 ? e_glob[0] / wall_time : 0.0);
+        printf("METRIC_RAPL_NODES_SAMPLED: %d\n", glob_i[3]);
+        printf("METRIC_CARBON_BASIS: %s\n", (e_glob[4] > 0 && e_glob[4] >= glob_i[3]) ? "psys" : "package+dram");
+        printf("METRIC_CARBON_GRAMS_RAPL: %.6f\n", e_glob[3]);
+        printf("METRIC_CARBON_INTENSITY_MEAN: %.2f\n", ci_mean);
+        printf("METRIC_CARBON_TRACE: %s\n", trace_path);
+        printf("METRIC_ONNX_RELOADS: %d\n", ps.onnx_reloads);
+        printf("METRIC_ONLINE_TRAIN_TRIGGERS: %d\n", ps.online_train_triggers);
+        printf("METRIC_ACTION_MIGRATIONS: %ld\n", ps.act_mig);
+        printf("METRIC_ACTION_APPROX: %ld\n", ps.act_apx);
+        printf("METRIC_ACTION_MIGRATIONS_LOCAL: %ld\n", ps.act_mig_local);
+        printf("METRIC_ACTION_NONE: %ld\n", ps.act_none);
+        for (int s = 0; s < N_STRAT; s++) printf("METRIC_STRATEGY_%s: %ld\n", strat_names[s], ps.strat[s]);
+        printf("METRIC_RL_GUIDED: %ld\n", ps.rl_guided);
+        printf("METRIC_LEARNER: %s\n", g_learner == LEARNER_AC ? "actor-critic"
+               : (g_learner == LEARNER_MODEL ? "calibrated-model" : "strategy-selection"));
+        if (balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_SELECT) {
+            printf("METRIC_SELECT_ARM: %s\n", select_arm_names[select_run_arm()]);
+            printf("METRIC_SELECT_ABORTED: %d\n", select_aborted());
+            printf("METRIC_SELECT_BEST: %s\n", select_arm_names[select_best_arm()]);
+            printf("METRIC_SELECT_RUNS: %.0f\n", select_runs());
+            printf("METRIC_SELECT_TIME: %.6f\n", select_run_time());
+            printf("METRIC_SELECT_CELLS: %.6g\n", select_run_cells());
+        }
+        int model_on = balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_MODEL;
+        printf("METRIC_CALIB_SAMPLES: %ld\n", model_on ? calib_samples() : 0L);
+        const char *ct[CALIB_TARGETS] = {"GREEDY", "DIFFUSION", "SINGLE", "APPROX", "COST"};
+        for (int k = 0; k < CALIB_TARGETS; k++)
+            printf("METRIC_CALIB_RATIO_%s: %.4f\n", ct[k], model_on ? calib_mean(k) : 0.0);
+        printf("METRIC_SEED: %u\n", seed);
+        printf("METRIC_NODES: %d\n", num_nodes);
+        printf("METRIC_NET_LATENCY_US: %.2f\n", g_net_lat * 1e6);
+        printf("METRIC_NET_BANDWIDTH_MBPS: %.2f\n", g_net_bw / 1e6);
+        printf("METRIC_NET_INTRA_BANDWIDTH_MBPS: %.2f\n", g_intra_bw / 1e6);
+        printf("METRIC_SUBSTEPS: %d\n", substeps);
+        printf("METRIC_ZOLTAN_INTERVAL: %d\n", zoltan_interval);
+        printf("METRIC_BLOCKS_PER_SIDE: %d\n", M);
+        printf("METRIC_BLOCK_CELLS: %d\n", base_n);
+        printf("METRIC_LMAX: %d\n", lmax);
+        printf("METRIC_HALO_MESSAGES: %ld\n", halo_msgs);
+        printf("METRIC_OVERLAP: %d\n", g_overlap);
+        printf("METRIC_HALO_AGGREGATE: %d\n", g_halo_aggregate);
+        printf("METRIC_FUSED_COLLECTIVES: %d\n", g_fused);
+        printf("METRIC_HYSTERESIS: %d\n", hysteresis);
+        printf("METRIC_DEFERRED_ACTIONS: %ld\n", ps.deferred);
+        printf("METRIC_ABLATION: %s\n", ablation_names[g_ablation]);
+        printf("METRIC_FINAL_REF: %s\n", ref_status);
+        if (!strcmp(ref_status, "ok")) {
+            printf("METRIC_FINAL_L2_ERR: %.6e\n", fin_l2);
+            printf("METRIC_FINAL_LINF_ERR: %.6e\n", fin_linf);
+        }
+        fflush(stdout);
+    }
+
+    if (telemetry) fclose(telemetry);
+    if (zctx) zoltan_context_destroy(zctx);
+    if (balancer == BALANCER_HYBRID_AI && rank == 0) {
+        if (g_learner == LEARNER_AC) ai_engine_cleanup();
+        else if (g_learner == LEARNER_MODEL) calib_save(CALIB_STATE_PATH);
+    }
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) block_free(&blocks[i]);
+    free(blocks); free(info); free(nblocks_int); free(pressures); free(block_time);
+    free(lat_matrix); free(node_of); free(g_load_var); free(ext);
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) free(g_scratch[i]);
+    carbon_free(&trace);
+    domain_free(&dom);
+    MPI_Comm_free(&node_comm);
+    MPI_Finalize();
+    return 0;
+}
