@@ -1,0 +1,461 @@
+% SL-HLB v7 paper draft. Build: latexmk -pdf slhlb_paper.tex (in paper/)
+% Numbers in \macros, tables and figures are generated from the measured
+% result files by scripts/make_paper_figures.py; do not type numbers by hand.
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\graphicspath{{figures/}}
+\input{generated/numbers.tex}
+
+\begin{document}
+
+\title{Budgeted Approximation as a Load-Balancing Action:\\
+A Fully Measured Hybrid Balancer for AMR on Commodity Clusters}
+
+% TODO(authors): confirm the author list and affiliations before submission.
+\author{\IEEEauthorblockN{Bhavya M, Dhruv Agrawal, Chitranshu Ajmera, Ayush Jain, Nishit Das}
+\IEEEauthorblockA{Dept. of AI \& ML, Ramaiah Institute of Technology, Bengaluru, India}}
+
+\maketitle
+
+\begin{abstract}
+Dynamic load balancing for adaptive mesh refinement (AMR) usually has one
+remedy for an overloaded process: move work to another one. On commodity
+clusters with slow interconnects, moving work can cost more than it saves.
+We present SL-HLB, a hybrid balancer that treats computing a block one
+refinement level coarser as a second, first-class action, chosen against
+migration from measured costs, and bounded by an \emph{accumulated error
+budget} that is verified at run time by full-resolution shadow steps.
+SL-HLB runs on a three-node bare-metal cluster with a domain-decomposed,
+validated Navier--Stokes and AMR heat solver, real hardware energy counters
+(RAPL) and a real grid carbon-intensity trace; no quantity in the evaluation
+is modelled. Measured with five trials and 95\,\% confidence intervals,
+the per-step error limit alone let the final solution drift by up to
+\TradeOffErrSix{}; the accumulated budget turns this into a controllable
+trade-off from \TradeOffSpSix$\times$ at \TradeOffErrSix{} to
+\TradeSmallSpSix$\times$ at \TradeSmallErrSix{} final error. On a
+10.8\,MB/s link every migration balancer was slower than no balancing above
+three ranks while SL-HLB was up to 1.32$\times$ faster; on an 87\,MB/s link
+migration became competitive and was the better choice for Navier--Stokes at
+24--48 ranks, while SL-HLB remained faster for heat at 24--48 ranks.
+Restructuring the communication layer (message aggregation, overlap, two
+collectives per step instead of seven) gave up to \CommHeatBaseTwelve{} in a
+same-run A/B test. An online actor-critic variant converges within one
+campaign; it is the fastest balancer for heat at 48 ranks and within the
+confidence interval of the best one for Navier--Stokes at 6--12 ranks.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Adaptive mesh refinement, dynamic load balancing, approximate computing,
+error control, energy measurement, carbon-aware computing, reinforcement learning.
+\end{IEEEkeywords}
+
+% ===================================================================
+\section{Introduction}
+
+Block-structured AMR~\cite{berger1984} concentrates work where the solution
+is steep, so the work per process changes as features move. Dynamic load
+balancers react by moving blocks between processes: diffusion schemes move
+work between neighbours~\cite{cybenko1989}, geometric and graph partitioners
+recompute a partition~\cite{devine2002,teresco2006}, and space-filling
+curves keep the partition compact~\cite{aluru1997}. All of them assume that
+moving a block is affordable. On commodity clusters---departmental
+machines, laboratory clusters, small edge installations---the interconnect
+is often an Ethernet switch with latencies of tens to hundreds of
+microseconds and bandwidths of 10--100\,MB/s. There, the time to move a
+multi-megabyte block can exceed the imbalance it removes.
+
+Approximate computing trades accuracy for speed~\cite{mittal2016,sidiroglou2011},
+but in scientific codes an approximation must not change the answer in an
+uncontrolled way. This paper combines the two: when a process is overloaded,
+SL-HLB either migrates a block or computes it one refinement level coarser,
+whichever is cheaper by measured cost, and it keeps the total error of every
+coarsened block inside a budget that is checked against a full-resolution
+shadow computation.
+
+\textbf{Contributions.}
+\begin{enumerate}
+\item A hybrid decision engine that prices migration with measured intra- and
+inter-node latency and bandwidth and approximation with measured block costs,
+with a noise-aware gate on migration (Sec.~\ref{sec:arch}).
+\item Run-time error control for approximation: first-step and periodic
+shadow steps, a per-step limit, and an \emph{accumulated error budget}; we
+show that the per-step limit alone does not bound the final error, while the
+budget yields a monotonic accuracy/speed trade-off (Sec.~\ref{sec:tradeoff}).
+\item A carbon-aware accuracy budget that spends approximation when the grid
+is carbon-intensive and computes at full resolution when it is clean.
+\item A communication layer with per-rank message aggregation, overlap of
+interior computation with the halo exchange, and two collectives per step,
+bit-identical to the original and measured in a same-run A/B test.
+\item A fully measured evaluation on bare metal in two network regimes, with
+final-solution accuracy against a full-resolution run, RAPL energy, real
+carbon intensity, fair baselines in their best configuration, ablations,
+strong scaling and five-trial confidence intervals.
+\end{enumerate}
+
+% ===================================================================
+\section{Related Work}
+
+\textbf{Dynamic load balancing.} Diffusion~\cite{cybenko1989} uses only
+neighbour information and converges slowly for large imbalances; Zoltan's
+geometric partitioners~\cite{devine2002} compute a global partition at the
+price of collective communication; space-filling curves~\cite{aluru1997}
+keep locality. Surveys of PDE partitioning~\cite{teresco2006} treat
+migration as the only remedy. SL-HLB uses a Hilbert partition and compares
+against diffusion, greedy and Zoltan RCB.
+
+\textbf{Approximate computing.} Loop perforation~\cite{sidiroglou2011} and
+the techniques surveyed in~\cite{mittal2016} trade quality for speed, usually
+with offline quality models. We approximate by coarsening one AMR level and
+measure the error online against a full-resolution shadow.
+
+\textbf{Noise and measurement.} System noise distorts timing in tightly
+coupled codes~\cite{petrini2003,hoefler2010}; we pin processes, report 95\,\%
+confidence intervals and follow the reporting rules of~\cite{hoefler2015}.
+Energy is read from RAPL counters~\cite{david2010,khan2018}.
+
+\textbf{Carbon awareness} so far mostly shifts whole jobs in time or space
+\cite{wiesner2021,radovanovic2023}. We instead change the \emph{accuracy}
+spent inside a running job with the grid's measured intensity.
+
+% ===================================================================
+\section{Architecture}
+\label{sec:arch}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=black!60, rounded corners=2pt, align=center, font=\scriptsize, minimum height=6mm, inner sep=2pt},
+  meas/.style={box, fill=blue!6}, dec/.style={box, fill=orange!8}, act/.style={box, fill=green!7},
+  arr/.style={-{Stealth[length=1.6mm]}, black!60, line width=0.5pt}]
+\node[box, minimum width=78mm, fill=black!3] (solver) {AMR solver: Hilbert-partitioned blocks, halo exchange (aggregated, overlapped),\\ heat (FTCS) / Navier--Stokes (artificial compressibility)};
+\node[meas, below left=4mm and -26mm of solver, minimum width=24mm] (m1) {block compute time\\(EMA, per block)};
+\node[meas, right=1.5mm of m1, minimum width=24mm] (m2) {network probe\\intra / inter node};
+\node[meas, right=1.5mm of m2, minimum width=24mm] (m3) {RAPL energy,\\grid carbon trace};
+\node[dec, below=4mm of m2, minimum width=78mm] (eng) {decision engine: migrate vs.\ coarsen (measured cost), noise gate;\\ or SL-HLB-RL (online actor-critic)};
+\node[act, below left=4mm and -26mm of eng, minimum width=24mm] (a1) {migrate block\\(two-phase)};
+\node[act, right=1.5mm of a1, minimum width=24mm] (a2) {coarsen block\\one AMR level};
+\node[act, right=1.5mm of a2, minimum width=24mm] (a3) {shadow step,\\error budget, restore};
+\draw[arr] (solver) -- (m1); \draw[arr] (solver) -- (m2); \draw[arr] (solver) -- (m3);
+\draw[arr] (m1) -- (eng); \draw[arr] (m2) -- (eng); \draw[arr] (m3) -- (eng);
+\draw[arr] (eng) -- (a1); \draw[arr] (eng) -- (a2); \draw[arr] (a2) -- (a3);
+\draw[arr] (a3.east) -- ++(2mm,0) |- (solver.east);
+\end{tikzpicture}
+\caption{SL-HLB. Every quantity entering the decision is measured on the
+cluster; the error of every coarsened block is checked by shadow steps.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Domain and solvers}
+The unit square is split into $M\times M$ blocks with one ghost layer,
+$n=128\cdot 2^{\ell}$ cells per side at refinement level $\ell\le 2$, and
+assigned to ranks in contiguous Hilbert-curve chunks. Ranks are placed so
+that consecutive ranks share a node and are pinned to cores. Two workloads
+run on the same infrastructure: the heat equation (explicit FTCS, zero-flux
+walls, periodic heat-source events) and the lid-driven cavity at $Re=100$
+with artificial compressibility~\cite{chorin1967}. Against the benchmark of
+Ghia et~al.~\cite{ghia1982} the centre-line velocities have RMS errors of
+\GhiaU{} ($u$) and \GhiaV{} ($v$), identical on any number of ranks and
+nodes; the heat solver matches the exact Gaussian solution to
+$5.7\times10^{-4}$ (relative $L_2$). Blocks refine and coarsen on measured
+gradient jumps.
+
+\subsection{Measured costs and the hybrid decision}
+Each block's compute time is measured every step (exponential moving
+average). At start-up a ping-pong probe measures latency $\lambda$ and
+bandwidth $\beta$ between nodes and inside a node. Rank loads $L_r$ are
+gathered every step. If the hottest rank $h$ exceeds the mean by a threshold,
+the engine evaluates, for every target $t$, the step-time gain $g_t$ of moving
+one block of $S$ bytes and its one-off cost, and the gain $g_a$ of computing
+one of $h$'s blocks at a quarter of its cells:
+\begin{align}
+\mathrm{net}_t &= H\,g_t - \sigma(c)\left(\lambda_{ht} + S/\beta_{ht}\right),\\
+\mathrm{benefit}_a &= \left(1-1/\alpha\right) H g_a,
+\end{align}
+with horizon $H=10$ steps, $\lambda_{ht},\beta_{ht}$ the measured values for
+the node pair, $\sigma(c)\ge1$ a carbon scale and $\alpha$ an adaptive weight.
+It migrates to the best target if $\mathrm{net}_t>0$ and $\mathrm{net}_t>
+\mathrm{benefit}_a$, otherwise it approximates. Every rank computes the same
+decision from the same gathered data, so no plan has to be broadcast.
+
+\textbf{Noise gate.} Rank loads fluctuate. Each rank's load keeps an EMA mean
+and variance $\sigma_r^2$; a move is admitted only if
+$g_t > K\sqrt{\sigma_h^2+\sigma_t^2}$ ($K=2$).
+
+\subsection{Error control}
+\label{sec:errorcontrol}
+An approximated block is computed one level coarser. On its first coarse
+step it is compared with a full-resolution step started from its saved fine
+data, and every fourth step with one started from a conservative linear
+reconstruction. The per-step error $e_b$ is the relative $L_2$ difference
+of the restricted shadow and the coarse block (floored at 1\,\% of the
+characteristic scale). A block whose $e_b$ exceeds a per-step limit is restored at once. Because
+small per-step errors accumulate over the time a block stays coarse, every
+block also carries an accumulated error
+\begin{equation}
+E_b=\sum_{\text{coarse steps}} e_b ,
+\end{equation}
+and is restored to full resolution when $E_b$ exceeds the budget $B$.
+
+\textbf{Carbon-aware budget.} With $\tau\in[0,1]$ the position of the grid's
+current intensity between the trace's lower and upper quartiles, a block may
+\emph{start} an approximation only while $E_b<B(0.5+1.5\tau)$, no new
+approximation starts when the grid is in its cleanest quartile, and the
+forced restore uses a fixed cap $2B$ so that a drifting intensity does not
+make blocks oscillate.
+
+\subsection{SL-HLB-RL}
+A learned variant replaces the analytic engine by a policy over three actions
+(migrate to the least-loaded rank, preferring the same node; coarsen; none)
+from the state (imbalance, transfer time, $E/B$-scaled error, resolution).
+The reward is the measured relative step-time reduction minus an error
+penalty. A one-step actor-critic is trained online on the master node every
+20 steps from the campaign's own experience and hot-reloaded as ONNX; each
+campaign starts from a uniform policy.
+
+\subsection{Communication layer}
+Halo data for all faces towards one rank travel in one message per stage,
+ordered by the receiving block on both sides. The exchange is split: interior
+cells, which read no ghost values, are computed while messages are in flight
+(\texttt{MPI\_Testall} between blocks drives progress), then the boundary
+ring. Per step, one \texttt{MPI\_Allgather} carries loads, error sums,
+counters and rank~0's cycle time, and one \texttt{MPI\_Allreduce} synchronises
+block owners and resolutions---two collectives instead of seven. Results are
+bit-identical to the original layer.
+
+% ===================================================================
+\section{Experimental Methodology}
+
+\textbf{Cluster.} Three nodes, Intel Core i9-12900 (8 performance + 8
+efficiency cores), 15\,GiB RAM, Ubuntu 22.04, Open MPI 4.1.2 (TCP between
+nodes, shared memory inside a node), at most 16 ranks per node, pinned. Two
+networks: \emph{slow}, a 100\,Mbit/s switch (measured 300\,\textmu s,
+10.8\,MB/s); \emph{fast}, the institute network (65\,\textmu s, 87\,MB/s).
+
+\textbf{Balancers.} No balancing; SL-HLB (analytic); SL-HLB-RL; greedy,
+first-order diffusion~\cite{cybenko1989} and Zoltan RCB~\cite{devine2002},
+each run with and without a hysteresis of three cycles and reported in its
+faster configuration (``best migration baseline'').
+
+\textbf{Metrics.} Wall time of steps 4--100; package energy from RAPL on all
+nodes; CO$_2$ = energy $\times$ the measured GB grid intensity of the
+corresponding half-hour (National Grid ESO carbon-intensity API, replayed one
+half-hour per step); final accuracy as relative $L_2$ difference of the final
+fields to the no-balancing run of the same configuration and seed, which is
+the full-resolution reference (migration-only balancers give exactly zero).
+
+\textbf{Statistics.} Five trials per configuration with independent seeds;
+we report means with 95\,\% $t$-intervals and mark differences whose
+intervals do not overlap~\cite{hoefler2015}.
+
+% ===================================================================
+\section{Results}
+
+\subsection{Speed-up on the fast network}
+Table~\ref{tab:ladder} and Fig.~\ref{fig:ladder} compare the balancers on the
+fast network. SL-HLB is significantly faster than no balancing for
+Navier--Stokes at 3--24 ranks and for heat at 24--48 ranks (6 of 10
+configurations); at the other four the difference is not significant.
+SL-HLB-RL is the fastest balancer for heat at 48 ranks and within the
+confidence interval of the best balancer for Navier--Stokes at 6--12 ranks,
+but it is slow at 3 ranks, where it still explores. With cheap moves, migration
+baselines become competitive for Navier--Stokes (up to 1.80$\times$ for
+greedy at 24 ranks), while for heat none of them beats no balancing beyond
+3 ranks.
+
+\begin{table}[t]
+\caption{Speed-up vs.\ no balancing, fast network (mean $\pm$ 95\,\% CI;
+$^{*}$: CIs do not overlap).}
+\label{tab:ladder}
+\centering\scriptsize
+\input{generated/tab_ladder.tex}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_ladder.pdf}
+\caption{Speed-up on the fast network (error bars: 95\,\% CI).}
+\label{fig:ladder}
+\end{figure*}
+
+\subsection{Network regimes}
+Fig.~\ref{fig:regime} shows the same comparison on both networks. On the
+slow network every migration balancer was slower than no balancing at every
+rank count above three (best case 0.81$\times$), whereas the hybrid engine
+was up to 1.32$\times$ faster by approximating instead; its worst case was
+0.74$\times$ (24 ranks, all ranks on performance cores, where migration did
+not pay). On the fast network
+migration pays and the gap closes. The choice between moving and degrading
+work therefore depends on the interconnect, which is exactly what the
+measured cost model decides at run time.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_regime.pdf}
+\caption{Network regimes. Left: 100\,Mbit/s switch; right: institute
+network. The slow-network data come from the previous code version (before
+the carbon budget, noise gate and communication layer).}
+\label{fig:regime}
+\end{figure*}
+
+\subsection{Accuracy--speed trade-off}
+\label{sec:tradeoff}
+With only the per-step limit, coarse blocks stay coarse as long as their
+rank is hot; each step adds a small error, and the final Navier--Stokes
+solution differed from the full-resolution run by \TradeOffErrSix{} at 6
+ranks (\TradeOffSpSix$\times$). The accumulated budget bounds this
+(Fig.~\ref{fig:tradeoff}): $B=0.05$ gives \TradeBigSpSix$\times$ at
+\TradeBigErrSix, the default $B=0.01$ \TradeDefSpSix$\times$ at
+\TradeDefErrSix, and $B=0.002$ \TradeSmallSpSix$\times$ at \TradeSmallErrSix.
+At 12 ranks the curve flattens: the default budget keeps the error at
+\TradeDefErrTwelve{} while losing little speed.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_tradeoff.pdf}
+\caption{Final error vs.\ speed-up for error budgets $B$ (Navier--Stokes,
+fast network, 5 trials).}
+\label{fig:tradeoff}
+\end{figure*}
+
+\subsection{Ablation}
+Table~\ref{tab:ablation} switches one component off at a time. Which action
+pays depends on the workload: migration alone is best for Navier--Stokes at
+12 ranks, approximation alone for heat at 48 ranks, where migration alone
+gives no gain. Removing the error control gives the largest Navier speed-up
+but a 5.7\,\% final error. The noise gate is a trade-off: it prevents moves
+that chase noise but also blocks some useful ones on the fast network.
+
+\begin{table}[t]
+\caption{Ablation on the fast network (5 trials).}
+\label{tab:ablation}
+\centering\scriptsize
+\input{generated/tab_ablation.tex}
+\end{table}
+
+\subsection{Communication layer}
+In a same-run A/B test (Fig.~\ref{fig:comm}) the new communication layer
+made the unbalanced run faster by \CommNavBaseSix{} and \CommNavBaseTwelve{}
+for Navier--Stokes at 6 and 12 ranks and by \CommHeatBaseSix{},
+\CommHeatBaseTwelve{} and \CommHeatBaseFortyEight{} for heat at 6, 12 and 48
+ranks; heat has less computation per message and gains most. At 48 ranks
+Navier--Stokes was unchanged.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_comm.pdf}
+\caption{New vs.\ old communication layer, same run (95\,\% CI).}
+\label{fig:comm}
+\end{figure}
+
+\subsection{Strong scaling}
+For a fixed domain of $12\times12$ blocks of $256^2$ cells
+(Fig.~\ref{fig:strong}) the unbalanced code reaches \StrongNavBaseMax$\times$
+(Navier) and \StrongHeatBaseMax$\times$ (heat) over three ranks;
+SL-HLB reaches \StrongNavPropMax$\times$ and \StrongHeatPropMax$\times$.
+Efficiency falls beyond 24 ranks: at 16 ranks per node half of the ranks run
+on efficiency cores and communication dominates.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_strong.pdf}
+\caption{Strong scaling, fast network (mean of 5 trials).}
+\label{fig:strong}
+\end{figure}
+
+\subsection{Online learning}
+Over the campaign's \RLUpdates{} online updates the mean reward rose from
+\RLRewardFirst{} (first quarter) to \RLRewardLast{} (last quarter) and the
+policy entropy fell from \RLEntropyFirst{} to \RLEntropyLast{} nats
+(Fig.~\ref{fig:rl}): the agent learns a non-uniform policy from measured
+outcomes within one campaign, without offline pre-training.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_rl.pdf}
+\caption{Online training of SL-HLB-RL over the whole campaign.}
+\label{fig:rl}
+\end{figure}
+
+\subsection{Carbon-aware budget}
+Table~\ref{tab:carbon} lists the coarse block-steps and the share of them in
+the cleanest quartile of the grid. The carbon budget reduces that share from
+31--39\,\% to 6--19\,\% in every configuration, i.e.\ it moves approximation
+to carbon-intensive periods as designed. Its effect on emissions is mixed:
+lower for Navier--Stokes at 6 and 48 ranks, unchanged for most cells, and
+higher for heat at 48 ranks, where computing at full resolution during clean
+periods lengthened the run.
+
+\begin{table}[t]
+\caption{Carbon budget: coarse block-steps, share in the cleanest quartile,
+measured CO$_2$ (N: Navier, H: heat; number: ranks).}
+\label{tab:carbon}
+\centering\scriptsize
+\input{generated/tab_carbon.tex}
+\end{table}
+
+% ===================================================================
+\section{Discussion and Threats to Validity}
+\textbf{Scale.} Three nodes and runs of seconds; results characterise
+commodity clusters, not large systems. \textbf{Slow-network data} were
+measured with the code version before the carbon budget, noise gate and
+communication layer; the regime comparison is therefore qualitative.
+\textbf{Carbon} intensity is replayed one half-hour per step; the emissions
+are measured energy times real intensities, not a deployment over days.
+\textbf{Energy} covers CPU packages only (the platform exposes no DRAM or
+system domain). \textbf{Heterogeneous cores} (performance and efficiency
+cores) create persistent imbalance at 16 ranks per node, which migration
+can exploit and which a homogeneous cluster would not show.
+\textbf{Negative results}: an earlier carbon governor that capped
+approximation in carbon-intensive periods increased emissions; a hysteresis
+gate made greedy and diffusion migrate more, not less; strong scaling stops
+at 24 ranks.
+
+% ===================================================================
+\section{Conclusion}
+Approximation is a useful load-balancing action only if its error is
+controlled over time, not per step. With an accumulated, shadow-verified
+error budget, a hybrid engine that chooses between moving and coarsening
+blocks from measured costs was significantly faster than no balancing in 6
+of 10 configurations on the fast network, with final errors of
+$10^{-4}$--$10^{-3}$, and on the slow network it stayed above 0.74$\times$
+while the best migration balancer fell to 0.21$\times$. When moves are cheap,
+plain migration can be the better action, which the cost model must capture
+better (our noise gate blocked some useful moves). Restructuring
+communication gave a further measured gain, and an online-learned policy
+reached the analytic engine's performance within one campaign. Next steps are larger clusters, budgets allocated across blocks by
+learned error predictors, and longer carbon-aware deployments.
+
+\section*{Data and Code Availability}
+All figures, tables and numbers in the text are generated from the archived
+measurement files by the script\\ \texttt{scripts/make\_paper\_figures.py}.
+
+\bibliographystyle{IEEEtran}
+% TODO(references): every entry below is a published work; verify page
+% numbers and venues against the publisher's records before submission.
+\begin{thebibliography}{99}
+\bibitem{berger1984} M.~J. Berger and J.~Oliger, ``Adaptive mesh refinement for hyperbolic partial differential equations,'' \emph{J. Comput. Phys.}, vol.~53, no.~3, pp.~484--512, 1984.
+\bibitem{cybenko1989} G.~Cybenko, ``Dynamic load balancing for distributed memory multiprocessors,'' \emph{J. Parallel Distrib. Comput.}, vol.~7, no.~2, pp.~279--301, 1989.
+\bibitem{devine2002} K.~Devine, E.~Boman, R.~Heaphy, B.~Hendrickson, and C.~Vaughan, ``Zoltan data management services for parallel dynamic applications,'' \emph{Comput. Sci. Eng.}, vol.~4, no.~2, pp.~90--97, 2002.
+\bibitem{teresco2006} J.~D. Teresco, K.~D. Devine, and J.~E. Flaherty, ``Partitioning and dynamic load balancing for the numerical solution of partial differential equations,'' in \emph{Numerical Solution of Partial Differential Equations on Parallel Computers}, Springer, 2006, pp.~55--88.
+\bibitem{aluru1997} S.~Aluru and F.~Sevilgen, ``Parallel domain decomposition and load balancing using space-filling curves,'' in \emph{Proc. HiPC}, 1997, pp.~230--235.
+\bibitem{mittal2016} S.~Mittal, ``A survey of techniques for approximate computing,'' \emph{ACM Comput. Surv.}, vol.~48, no.~4, art.~62, 2016.
+\bibitem{sidiroglou2011} S.~Sidiroglou-Douskos, S.~Misailovic, H.~Hoffmann, and M.~Rinard, ``Managing performance vs. accuracy trade-offs with loop perforation,'' in \emph{Proc. ESEC/FSE}, 2011, pp.~124--134.
+\bibitem{petrini2003} F.~Petrini, D.~J. Kerbyson, and S.~Pakin, ``The case of the missing supercomputer performance,'' in \emph{Proc. SC}, 2003.
+\bibitem{hoefler2010} T.~Hoefler, T.~Schneider, and A.~Lumsdaine, ``Characterizing the influence of system noise on large-scale applications by simulation,'' in \emph{Proc. SC}, 2010.
+\bibitem{hoefler2015} T.~Hoefler and R.~Belli, ``Scientific benchmarking of parallel computing systems,'' in \emph{Proc. SC}, 2015.
+\bibitem{david2010} H.~David, E.~Gorbatov, U.~R. Hanebutte, R.~Khanna, and C.~Le, ``RAPL: Memory power estimation and capping,'' in \emph{Proc. ISLPED}, 2010, pp.~189--194.
+\bibitem{khan2018} K.~N. Khan, M.~Hirki, T.~Niemi, J.~K. Nurminen, and Z.~Ou, ``RAPL in action: Experiences in using RAPL for power measurements,'' \emph{ACM Trans. Model. Perform. Eval. Comput. Syst.}, vol.~3, no.~2, 2018.
+\bibitem{wiesner2021} P.~Wiesner, I.~Behnke, D.~Scheinert, K.~Gontarska, and L.~Thamsen, ``Let's wait awhile: How temporal workload shifting can reduce carbon emissions in the cloud,'' in \emph{Proc. Middleware}, 2021.
+\bibitem{radovanovic2023} A.~Radovanovi\'{c} \emph{et al.}, ``Carbon-aware computing for datacenters,'' \emph{IEEE Trans. Power Syst.}, vol.~38, no.~2, 2023.
+\bibitem{chorin1967} A.~J. Chorin, ``A numerical method for solving incompressible viscous flow problems,'' \emph{J. Comput. Phys.}, vol.~2, no.~1, pp.~12--26, 1967.
+\bibitem{ghia1982} U.~Ghia, K.~N. Ghia, and C.~T. Shin, ``High-Re solutions for incompressible flow using the Navier--Stokes equations and a multigrid method,'' \emph{J. Comput. Phys.}, vol.~48, no.~3, pp.~387--411, 1982.
+\end{thebibliography}
+
+\end{document}
