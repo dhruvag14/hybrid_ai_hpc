@@ -1,0 +1,28 @@
+#ifndef BALANCERS_H
+#define BALANCERS_H
+
+/*
+ * Baseline load-balancer planners (greedy, Cybenko diffusion).
+ *
+ * Planners are pure functions of the global pressure vector: they never call
+ * MPI themselves. Rank 0 runs the planner, broadcasts the resulting move list
+ * and every rank executes it through the simulator's migrate_block()
+ * handshake, in list order. Keeping all communication in one place is what
+ * makes the baselines deadlock-free on a multi-node TCP network.
+ */
+
+#define MAX_PLAN 16
+
+typedef struct {
+    int src, dest;
+} MigrationPair;
+
+/* Repeatedly move one block from the most- to the least-loaded rank. */
+int greedy_plan(const double *pressures, const int *nblocks, int size,
+                MigrationPair *out, int max_out);
+
+/* First-order diffusion on the rank ring (neighbours = rank +/- 1). */
+int diffusion_plan(const double *pressures, const int *nblocks, int size,
+                   MigrationPair *out, int max_out);
+
+#endif
