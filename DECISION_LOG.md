@@ -1,0 +1,1040 @@
+# DECISION_LOG — SL-HLB Bare-Metal Migration
+
+Format: **ID · date · status** — decision, reason, consequences.
+Status: ✅ applied · 🟡 applied, changes results vs. earlier runs · ❓ open (needs the author's call).
+
+Results produced before 2026-10-22 (WSL2 and the 2026-10-12/13 bare-metal runs)
+are **not directly comparable** with runs after this date for the items marked 🟡.
+
+**v6 (2026-10-22, D-029–D-034) replaced the simulator core.** Every result
+before v6, including the 2026-10-22 cluster run, comes from the synthetic v5
+model and is not comparable. v5 is archived as
+`mca_project_legacy_backup_2026-10-22/slhlb_v5_simulated_package_2026-10-22.tar.gz`.
+Entries further below that describe v5 mechanisms (speed models, the
+dummy correction kernel, the pressure-iteration approximation, modelled
+energy, `--cost-model/--hotspots/--substeps adaptive/--speed-model` flags,
+PINN/GNN) are kept as history; those mechanisms no longer exist.
+
+---
+
+## v6 — everything measured (author's request: "implement everything missing from calling it actually real")
+
+### D-029 · 2026-10-22 · 🟡 Real domain-decomposed PDE solvers
+One global domain (unit square) split into an M×M block grid (≈ 3 blocks per
+rank), Hilbert-curve partition, one ghost layer per block, halo exchange
+every solver stage (non-blocking MPI between ranks, resampled between
+resolutions). Workloads: heat equation (FTCS, zero-flux walls) and the
+lid-driven cavity at Re = 100. **Author's choice: artificial compressibility**
+(Chorin) for Navier–Stokes, because it needs only neighbour exchanges (a
+projection method needs a global pressure solve, i.e. hundreds of global
+collectives per step over the 100 Mbit/s network). Validation modes
+`--validate ghia|heat` (docs/VALIDATION.md): Ghia et al. (1982) centre lines
+within 0.0017 / 0.0042 RMS (u / v); heat within 5.7 × 10⁻⁴ relative of the exact
+solution; identical results on 1, 2, 4 and 8 ranks. Known limitation:
+steady-state mean |∇·u| ≈ 0.012 from the pressure smoothing needed on a
+collocated grid. Replaced: the "workload1" scaffold (`v` and `p` reset every
+step, an independent cavity per block, no coupling) and the heat workload's
+dummy `heavy_correction()` kernel.
+Real geometry follows: Zoltan RCB partitions real block centres with measured
+weights, and the Hilbert keys are the blocks' real positions.
+
+### D-030 · 2026-10-22 · 🟡 Approximation = one AMR level coarser, error measured
+**Author's choice.** An approximated block is computed at half resolution
+(¼ of the cells) and prolonged back when its rank is no longer hot. Every 4
+steps each approximated block also runs a full-resolution shadow step from
+the same state; the relative L2 difference is the measured error
+(`METRIC_APPROX_ERROR_MEAN/MAX/SAMPLES`). It replaces the formula
+`l2_error_est = 0.015 × approx_energy_share` in the α guard (`--error-limit`,
+default 0.02) and in the RL state. Shadow time is reported separately
+(`METRIC_SHADOW_TIME`). WSL: heat error ~1 × 10⁻⁴, Navier ~1.1–1.6 × 10⁻².
+AMR now refines and coarsens on measured gradient jumps.
+
+### D-031 · 2026-10-22 · 🟡 Measured load
+A block's load is its measured compute time per step (moving average); a
+rank's load is the sum. Replaced: predicted size² load and the speed models
+(`--speed-model`). The decision engine now works in measured seconds.
+
+### D-032 · 2026-10-22 · 🟡 Energy and carbon fully measured
+Node leaders read every RAPL domain (package, DRAM, psys where present) every
+step with wrap-around handling; `METRIC_REAL_RAPL_ENERGY_JOULES` (packages),
+`METRIC_RAPL_DRAM_JOULES`, `METRIC_RAPL_PSYS_JOULES`. Carbon = Σ (measured energy
+of each step × grid intensity of that step), using psys when every node has it,
+else package + DRAM (`METRIC_CARBON_BASIS`). **Author approved the data source:**
+National Grid ESO Carbon Intensity API, measured ("actual") half-hourly GB
+intensity 2025-01-06 … 2025-01-20, CC BY 4.0, 673 points, 42–274 gCO₂/kWh,
+saved as `data/carbon_trace_uk.csv`. No open hourly Indian dataset was found
+(Electricity Maps needs a login, WattTime is paid, Ember India is monthly).
+One simulation step = one trace half-hour; the start offset comes from the
+seed (same window for every balancer within a trial). The governor's
+thresholds are the trace's quartiles. The run aborts if the trace is missing.
+Modelled energy and FLOP counts were removed from the outputs. Not measured:
+NIC, switch, disks, PSU losses.
+
+### D-033 · 2026-10-22 · 🟡 PINN and GNN removed; RL learns from measured outcomes
+**Author's choice: drop PINN** (a real surrogate of a cheap explicit stencil
+would be slower than the solver). The "GNN" picker was a heuristic and is
+gone; blocks are picked by measured cost (or Hilbert position for proposed).
+hybrid-ai actions: migrate / approximate / no action. State: imbalance, block
+transfer time on the measured network, measured error / limit, resolution.
+Reward (online_trainer.py) = 10 × relative step-time reduction − 2.5 × error/limit,
+from logged measured outcomes. The pre-trained policy (from the synthetic
+`offline_trainer.py` environment) is replaced by a neutral uniform policy
+(`ai_models/init_policy.py`), re-initialised at the start of every suite run.
+WSL check: from neutral, 23 / 17 / 11 migrate / approximate / none in 60 steps;
+training on that log moved P(approximate) 0.333 → 0.343.
+
+### D-034 · 2026-10-22 · ✅ No fabricated numbers in reports
+`plot_hybrid_ai_deep_dive.py` inserted a constant 14.8 % PINN share when the
+metric was missing and wrote fixed "observed" values (e.g. residual 0.120642)
+into every report; `analyze_workload1.py` wrote canned conclusions ("shows
+competitive wall-time performance"). All three removed. Reports now contain
+only computed values and say "not available" when data is missing.
+Retired files (moved to `mca_project_legacy_backup_2026-10-22/v5_simulated_components/`):
+`workload1_solver.*`, `workload1_convergence.c`, `workload1_poisson_test.c`,
+`convergence_study.py`, `validate_accuracy.py`, `generate_dashboard.py`, the
+PINN/GNN models and trainers, `offline_trainer.py`, `export_onnx.py`, and
+the v5-era generated reports.
+
+### D-035 · 2026-10-23 · 🟡 Contiguous rank placement
+**Applied (author's go-ahead, 2026-10-23):** every launch now uses
+`--map-by ppr:⌈ranks/nodes⌉:node` instead of `--map-by node`:
+`map_by()` in `scripts/mpi_launch.py` and `map_args N` in `cluster_env.sh`
+(used by `run_cluster_suite.sh` Phase 0/stress and `test_cluster_network.sh`).
+Consecutive ranks share a node, rank 0 stays on the master; with N not a
+multiple of 3 the last node gets fewer (16 → 6/6/4). All wall times change
+vs the 2026-10-23 run.
+**Finding (first v6 cluster run, analysis/CLUSTER_RUN_2026-10-23.md):**
+communication is 97–99.8 % of per-rank time from 12 ranks up. `--map-by node`
+puts rank r on node r mod 3, while the Hilbert partition gives consecutive
+ranks neighbouring chunks, so 85–92 % of rank-to-rank block faces cross the
+100 Mbit/s link at 12–72 ranks. With contiguous placement
+(`--map-by ppr:⌈ranks/3⌉:node`) the share would be 32 / 37 / 14 / 14 % at
+12 / 24 / 48 / 72 ranks (computed from the real partition). Change would go in
+`scripts/mpi_launch.py` and `cluster_env.sh`. Changes all wall times
+(🟡 once applied).
+
+### D-036 · 2026-10-23 · 🟡 Hard error limit for approximation
+**Applied:** `--error-limit` is now a per-block hard constraint (proposed and
+hybrid-ai share the execution path). (1) A newly approximated block gets a
+shadow step on its first step (not only every 4th step), so its error is known
+after one step. (2) Any approximate block whose measured error exceeds the
+limit returns to full resolution at once and may not be approximated for 16
+steps (`APPROX_BAN_STEPS`; the ban travels with a migrated block). (3) An
+approximation the engine asks for with no eligible block is refused, not
+counted. New metrics: `METRIC_APPROX_REFUSED`, `METRIC_APPROX_REVERTS`,
+`METRIC_APPROX_ERROR_OVER_LIMIT` (samples above the limit). The violating
+sample itself stays in the mean/max error, so the max can still exceed the
+limit (by one step per revert); `METRIC_APPROXIMATIONS` now counts only
+approximations actually applied. WSL check (12 ranks, Navier, limit 0.001 /
+0.005): every over-limit sample was followed by a revert (3/3, 9/9, 1/1, 6/6),
+all runs exit 0.
+**Finding:** proposed approximates whenever migration does not pay back; the
+α guard only lowers α. Measured Navier approximation error 1.4–2.7 × 10⁻² per
+step, above `--error-limit 0.02` at 12 ranks (2.7 × 10⁻²); at 3 ranks the
+final divergence is 0.140 vs 0.013 for baseline. Option: refuse (or undo) an
+approximation when the latest shadow-measured error of that block exceeds the
+limit, and report the number of refusals.
+
+### D-037 · 2026-10-23 · ❓ Migration on a 100 Mbit/s network
+**Finding:** with measured costs, proposed never migrated (a 1–6 MB block at
+10.7 MB/s never pays back within the 10-step horizon), so the α sweep is flat.
+Zoltan/diffusion/greedy migrate dozens to hundreds of times and run
+0.06–0.91× baseline; with communication dominant, measured compute imbalance
+is small and noisy, and greedy/diffusion chase that noise. Options: hysteresis
+(act only on imbalance that persists for several cycles) for the comparison
+balancers, and longer runs or more compute per step (larger `--block-cells`,
+more steps) so 3–6-rank runs are not 0.25–3 s with cv up to 98 %.
+
+### D-038 · 2026-10-23 · 🟡 Approximation error measured correctly
+**Investigation (WSL, `SLHLB_SHADOW_DEBUG=1` builds three shadow variants per
+sample and prints all three errors; limit set to 10 so nothing is reverted):**
+1. Prolonging the coarse block by injection (piecewise constant) **overstates
+   the error**: the fine stencil sees 2 × 2 steps the coarse stencil does not.
+   Navier, first steps: injection median 6.6–9.0 × 10⁻³, the block's real fine
+   data 1.6–2.9 × 10⁻⁴ (about 30× lower); periodic samples: injection 7.2 × 10⁻³ vs
+   conservative linear 1.6 × 10⁻³.
+2. The spikes (0.3–34) came from **blocks with no signal**: a block at rest has
+   a field norm of about 10⁻²⁰, so the relative error is rounding noise divided by
+   rounding noise.
+3. A block restored from approximation (or refined by AMR) was filled by
+   injection, so it carried 2 × 2 steps in the real solution.
+**Applied:** (a) first sample of a new approximation starts from the block's
+fine data saved when it was coarsened (`fine0`, exact reference); (b) periodic
+samples start from a conservative linear prolongation (minmod slopes,
+children average exactly to the parent); (c) the reference norm has a floor
+of 1 % of the characteristic scale per cell (`ERR_FLOOR_FRAC`; Navier: lid
+speed 1; heat: global RMS of T at t = 0); (d) `block_resize` prolongs with the
+same conservative linear scheme (AMR refine, end of approximation).
+**After the fix (WSL):** Navier max error 4.7 × 10⁻³–2.2 × 10⁻² (was up to 0.94);
+first-step median 1.6–2.9 × 10⁻⁴. Validation unchanged (Ghia 0.00167 / 0.00420,
+heat 5.7 × 10⁻⁴), heat conservation unchanged (1.4 × 10⁻⁵), physics identical
+for all migration-only balancers. Periodic samples still use a reconstructed
+start, so they remain an estimate (upper side) of the true error.
+Error numbers are not comparable with earlier runs.
+
+**Original finding (second cluster run, analysis/CLUSTER_RUN_2026-10-23b.md):** with
+D-036 every new approximation is sampled on its first step. Navier maxima at
+3–12 ranks are 0.13–0.50 (the 10:35 run, sampling only every 4th step,
+reported 0.05–0.11), so **the 10:35 run's error statistics were biased low**.
+The shadow starts from the coarse field prolonged by injection, so part of
+this may be a measurement transient rather than real approximation error.
+Options: keep the fine data from before coarsening as the shadow's start,
+and/or report first-step and steady samples separately. Also affects the RL
+reward (−2.5 × err/limit, err/limit up to 25).
+
+### D-035/D-036 measured effect (2026-10-23 11:15 run)
+Baseline 1.4–5.3× faster at 6–72 ranks; Ghia validation 74 s → 45.6 s; stress
+run communication 213.6 s → 83.1 s; reverts = over-limit samples in every
+configuration; Navier mean error at 24–72 ranks 2.0–2.2 × 10⁻² → 1.1–1.2 × 10⁻².
+
+### D-039 · 2026-10-23 · 🟡 hybrid-ai migrates within the node first
+The RL "migrate" action sent the hot rank's block to the least-loaded rank
+anywhere, usually on another node. It now picks the least-loaded rank on the
+hot rank's node when that rank is below the average load (shared-memory
+move), otherwise the least-loaded rank anywhere. New metric
+`METRIC_ACTION_MIGRATIONS_LOCAL`. The policy's state is unchanged.
+
+### D-040 · 2026-10-23 · 🟡 Intra-node bandwidth in the migration cost
+**Applied (author's go-ahead):** the topology probe now also measures
+intra-node bandwidth (8 B and 128 KiB ping-pong between the first pair of
+ranks that share a node; same pair on every rank, result broadcast). Same-node
+moves in `proposed_decision()` are priced with it; cross-node moves keep the
+network value. Without a same-node pair (e.g. 3 ranks, 1 per node) the network
+value is kept, since no move can stay inside a node. New metric
+`METRIC_NET_INTRA_BANDWIDTH_MBPS`. WSL (single machine): 3.3–7.8 GB/s,
+validation unchanged, all runs exit 0. Expect proposed to migrate within a
+node on the cluster from now on; not yet verified there.
+
+**Original finding:** `proposed_decision()` prices every move as latency × `lat_matrix` + bytes /
+network bandwidth (10.7 MB/s), even between two ranks on the same node, where
+the copy goes through shared memory. This is probably why proposed made 0
+migrations in both cluster runs. Option: measure intra-node bandwidth in the
+topology probe (as latency already is) and use it for same-node moves.
+
+### D-041 · 2026-10-23 · 🟡 Perturbation event applied to the saved fine copy
+**Finding (third cluster run, analysis/CLUSTER_RUN_2026-10-23c.md):** single
+error samples of 0.4–2.9 remained after D-038, one per affected run. Cause: the
+perturbation event (every 8 steps) was injected into a block that had just
+been coarsened, but not into its saved fine copy (`fine0`), so the first-step
+comparison counted the event as approximation error (reproduced in WSL:
+3.73 from `fine0` vs 1.0 × 10⁻⁴ from the linear start on the same sample).
+**Applied:** the event is also injected into `fine0` (the event is
+resolution-independent). WSL, 100 steps, 3/6/12 ranks × heat/navier ×
+proposed/hybrid-ai: 0 samples above 0.05, max 4 × 10⁻³, all runs exit 0.
+
+### D-042 · 2026-10-23 · ✅ Weak vs strong scaling
+**Applied:** suite phase 5 runs strong scaling: fixed 9 × 9-block domain
+(`--blocks-per-side 9`) at every rank count of the ladder, baseline /
+proposed / hybrid-ai, both workloads (`scripts/run_paper_experiments.py
+--mode strong` → `strong_scaling.json`); `scripts/analyze_paper.py` reports
+time, speed-up S = T(r₀)/T(r) and efficiency S·r₀/r with
+`results/figures/fig_strong_scaling.png`. The ladder (phases 1–2) stays weak
+scaling.
+
+**Original finding:** The suite only runs weak scaling (M = ⌈√(3 × ranks)⌉, domain grows with
+ranks). Baseline throughput falls from 9.1 × 10⁷ to 3.3 × 10⁷ cells/s (Navier, 3 →
+72 ranks): halo traffic grows 27 → 615 MB, per-core speed falls 4× once ranks
+use E-cores and Hyper-Threading, and halo waiting is counted as
+communication. A fixed-domain strong-scaling phase (e.g. `--blocks-per-side 9`,
+3 → 72 ranks) is needed for the paper; `MAX_LOCAL_BLOCKS` (48) limits M at 3
+ranks.
+
+### D-043 · 2026-10-23 · 🟡 Hysteresis for migration balancers → default 1, best-config baselines
+**Resolved (author's choice):** `--hysteresis` defaults to 1 (off) again. The
+ladder runs greedy, diffusion and Zoltan both ways (labels `greedy-h3`,
+`diffusion-h3`, `zoltan-h3` → `--hysteresis 3`, `split_label()` in
+`mpi_launch.py`), and `analyze_paper.py` reports each in its best
+configuration per rank count, naming the variant. Proposed runs with 1;
+the ablation keeps a `hyst3` variant.
+
+**Measured (cluster, 14:21 run, analysis/CLUSTER_RUN_2026-10-23d.md):** fewer
+moves for Zoltan (96 → 32 per run) and proposed (50–80 → 29–32), but **more** for
+greedy (e.g. Navier 12 ranks 14 → 145) and diffusion (12 → 170), both slower.
+The common imbalance test is almost always true (threshold 10 % / log₂(ranks
++ 1); the imbalance is persistent), so the gate only delays and the planners
+then fire a batch of up to 10 moves that overshoots. Reproduced in WSL
+(greedy 77 → 160); a fixed 10 % threshold did not help; a cooldown-after-move
+variant helped greedy but not diffusion. Proposed's ablation: `nohyst` 1.20×
+vs 1.02× (Navier 12 ranks). Options: default back to 1 and report each
+baseline in its best configuration, or cap moves per action at 1 when gated.
+
+**Why:** with cheap moves, greedy, diffusion, Zoltan and (after D-040)
+proposed reacted to short, noisy imbalances (e.g. greedy heat 24 ranks: 671
+moves per run; proposed 24 ranks: 80 moves, 0.70–0.77×). Comparing SL-HLB with
+balancers that chase noise would not be a fair baseline.
+**Applied:** `--hysteresis H` (default 3). All migration decisions (greedy,
+diffusion, Zoltan, proposed's migrations) need the common imbalance test
+(max load > average × (1 + threshold), the threshold proposed already used)
+to hold for H consecutive cycles; the streak restarts after a move. Every rank
+computes the same streak from the gathered loads, so the collective Zoltan
+path stays consistent. Approximation and hybrid-ai's learned actions are not
+gated. Metrics `METRIC_HYSTERESIS`, `METRIC_DEFERRED_ACTIONS`. `--hysteresis 1`
+restores the old behaviour (ablation variant `nohyst`). Changes all balancer
+results vs earlier runs.
+
+### D-044 · 2026-10-23 · ✅ End-to-end accuracy against a full-resolution run
+**Why:** the shadow error is a one-step local measure; a paper needs the
+error of the final solution.
+**Applied:** `--ref-out F` writes the final fields (heat T; Navier u, v) on a
+common grid of base_n/2 cells per block side (restricted average from finer
+blocks, conservative linear prolongation from coarser), gathered on rank 0;
+`--ref-in F` compares with such a file and prints `METRIC_FINAL_L2_ERR`
+(relative L2 over all cells), `METRIC_FINAL_LINF_ERR` (max error / max |ref|)
+and `METRIC_FINAL_REF` (ok / missing / mismatch). The drivers run baseline
+first for each (workload, ranks, trial) with `--ref-out`, the others with
+`--ref-in` (`scripts/mpi_launch.py`: `ref_args`, `baseline_first`,
+`clear_refs`); reference files live in `results/ref/` only while needed and
+are not archived. Seeds are per trial (1000 + trial), so the scenario is
+identical across balancers.
+**Check (WSL):** zoltan, greedy and diffusion give **exactly 0** error (the
+solution does not depend on the decomposition, and migration does not change
+it); proposed 2.5 × 10⁻⁵ (Navier) / 6.4 × 10⁻⁵ (heat), hybrid-ai
+1.7 × 10⁻³ / 1.5 × 10⁻⁴ at 6 ranks, 40 steps.
+
+### D-045 · 2026-10-23 · ✅ Ablation variants of the proposed engine
+`--ablation migonly | apxonly | noguard | nocarbon` switches one component off:
+migrate only (no approximation), approximate only (no migration), no hard
+error limit (D-036 off; error still measured), no carbon governor (no α caps,
+no carbon-scaled migration cost). Suite phase 6 (`run_paper_experiments.py
+--mode ablation` → `ablation.json`) runs, at 4 and 16 ranks per node: baseline,
+proposed, the four ablations, `nohyst` (`--hysteresis 1`) and error limits
+0.005 / 0.05 (accuracy/speed trade-off). `analyze_paper.py` writes the
+tables and `results/figures/fig_accuracy_tradeoff.png`.
+
+### D-046 · 2026-10-23 · 🟡 Accumulated-error budget
+**Applied:** `--error-budget B` (default 0.01). Every step a block is coarse
+it adds its latest measured per-step error to `err_acc` (carried with the
+block when it migrates); once `err_acc > B` the block returns to full
+resolution for the rest of the run. `noguard` disables both the per-step
+limit and the budget; `--error-budget 0` disables the budget. Metrics
+`METRIC_ERROR_BUDGET`, `METRIC_BUDGET_RESTORES`, `METRIC_ERR_ACC_MAX`,
+`METRIC_ERR_ACC_SUM`. Ablation variants `budget-0.002`, `budget-0.05`,
+`budget-off` (with the default 0.01 in `proposed`) give the accuracy/speed
+curve. **WSL check** (Navier, 6 ranks, approximation forced with `apxonly`,
+100 steps): budget off → final L2 1.1 × 10⁻¹ (886 coarse block-steps, 1.97 s);
+0.05 → 4.9 × 10⁻⁴ (262, 3.45 s); 0.01 → 1.6 × 10⁻⁴ (16, 3.65 s); 0.002 →
+1.8 × 10⁻⁴ (4, 3.75 s). Heat per-step errors (~10⁻⁵) never reach the budget.
+
+**Original finding:** **Measured:** Navier proposed has per-step error 2–8 × 10⁻⁴ but final L2 vs the
+full-resolution run 4.6–5.6 × 10⁻² (3 ranks) and 1.0–1.1 × 10⁻¹ (6 ranks), same in
+all trials; the final error follows the coarse block-steps (~1,130 at 6 ranks
+vs 40–154 at 12 ranks → 4–6 × 10⁻⁴). The per-step limit never triggers, and
+limits 0.005 / 0.02 / 0.05 give the same results. Ablation: the speed gains
+come from approximation (heat approximation-only 1.53× / 1.85× at 12 / 48
+ranks; migration-only 0.79–1.07×). Option: an accumulated-error budget (coarse
+block-steps or summed measured error per block; restore when spent), swept
+for the accuracy/speed curve.
+
+### D-047 · 2026-10-23 · 🟡 Pinned timing runs, at most 16 ranks per node
+**Applied:** `--bind-to core` in `mpi_launch.mpirun_cmd` and `cluster_env.sh`
+(cluster runs only; local runs stay unpinned). The rank ladder is 1, 2, 4, 8,
+16 ranks per node (3–48 on the default hostfile; the 72-rank point with
+Hyper-Threading siblings is dropped). Recommended trials: 5
+(`./run_cluster_suite.sh 5 100`). Strong scaling uses a larger fixed domain:
+12 × 12 blocks of 256² cells, one AMR level (`--max-level 1`), 3.3× more Navier
+cell updates than the 9 × 9 domain for about the same halo traffic (WSL, 3
+ranks); `MAX_LOCAL_BLOCKS` raised from 48 to 96 so 3 ranks can hold 48 blocks
+with room for migrations. Note: with 16 ranks per node, half run on E-cores
+(the i9-12900 has 8 P + 8 E cores); ≤ 8 per node stays on P-cores.
+
+**Original finding:** cv up to 53 % (ablation) and 69 % (ladder): 24 ranks per node use
+Hyper-Threading siblings and E-cores, ranks are not pinned. Options:
+`--bind-to core`, at most 16 ranks per node for timing runs, 5 trials.
+Strong scaling (fixed 9 × 9 domain) shows no speed-up past 6 ranks on this
+network; a larger fixed domain is needed to show scaling.
+
+### D-046/D-047 measured effect (2026-10-23 18:30 run, 5 trials, pinned)
+Navier proposed final L2 1.5–7.8 × 10⁻⁴ at every rank count (was up to 1.0 × 10⁻¹)
+while still significantly faster at 3, 6, 48 ranks (1.20–1.32×, 95 % CIs
+non-overlapping). Baseline cv 0.1–3.4 % at 3/6/24/48 ranks (12 ranks
+15–18 %). Strong scaling with the 12 × 12 × 256² domain still peaks at 6 ranks
+(efficiency 0.04 / 0.02 at 48). analysis/CLUSTER_RUN_2026-10-23e.md.
+
+### D-048 · 2026-10-24 · 🟡 Carbon-aware accuracy budget (replaces the α-cap governor)
+**Applied:** with t = position of the grid intensity between the trace's
+p25 and p75 (0 clean … 1 dirty): (1) **clean grid (< p25): no new
+approximations** (`METRIC_APPROX_CARBON_HELD`); (2) a block may *start* an
+approximation only while its accumulated error is below
+`--error-budget × (0.5 + 1.5 t)`; (3) a coarse block is forced back to full
+resolution at a fixed cap of `2 × --error-budget` (a drifting factor made
+blocks flip between coarse and fine and waste budget on first-step
+errors; seen in WSL: 11 vs 3 restores); budget spent no longer bans a block
+for good, so headroom returns when the grid gets dirtier; (4) α window
+[1 + t, 1.5 + 2t]. The migration cost keeps its carbon scaling. The old
+governor stays as `--ablation oldcarbon`. Trace windows: offset =
+seed × 7919 mod trace length (was seed mod length, so seeds 1000–1004 saw
+neighbouring windows with the same grid conditions). New metrics:
+`METRIC_BUDGET_FACTOR_MEAN`, `METRIC_APPROX_BLOCK_STEPS_CLEAN/_MID/_DIRTY`,
+`METRIC_CARBON_STEPS_CLEAN/_MID/_DIRTY`.
+**WSL check** (Navier, 6 ranks, 5 trace windows, new / old / none): share of
+coarse block-steps in dirty periods highest with the new mode in 4 of 5
+windows (19 / 11 / 15 %, 6 / 5 / 5 %, 51 / 42 / 46 %, 37 / 32 / 35 %); clean-window
+seed: 4 vs 796 / 722 coarse block-steps, final L2 3.9 × 10⁻⁵ vs 4.6 / 4.0 × 10⁻⁴;
+final error equal or lower in 4 of 5. CO₂ needs the cluster (no RAPL in WSL).
+
+**Original finding:**
+**Measured (ablation, 5 trials):** without the governor proposed is faster in
+all four cells (e.g. heat 12 ranks 1.38× vs 1.11×) and emits 6–18 % less CO₂
+(Navier 12 ranks 0.051 vs 0.058 g). The governor caps α in dirty-grid periods
+(final α 1.8–2.0 vs 3.1–3.4), i.e. less approximation and longer, more
+energy-hungry runs exactly when energy is most carbon-intensive. Option:
+invert it into a carbon-aware accuracy budget (spend more of the error budget
+when the grid is dirty, compute at full resolution when it is clean).
+
+### D-049 · 2026-10-24 · 🟡 Noise-aware migration gate
+**Applied:** every rank keeps an EMA mean and variance (β = 0.25) of each
+rank's measured load; a move in `proposed_decision()` must save more than
+`--noise-gate K` (default 2) standard deviations of the load difference
+sqrt(var_hot + var_target), otherwise the engine approximates instead.
+`METRIC_NOISE_GATED` counts decisions where the gate blocked every move;
+ablation variant `nogate` (`--noise-gate 0`). WSL (Navier, 12 ranks, 100
+steps, 2 seeds): 84 → 3 migrations, 86–89 gated decisions, time unchanged
+within noise (moves are nearly free in WSL; the cluster's 24-rank case is the
+real test).
+
+**Original finding:**
+**Measured:** at 24 ranks (8 per node, all P-cores) proposed is significantly
+slower on both workloads (0.74–0.77×, 53–81 migrations); at 48 ranks (half on
+E-cores) migration-only is the best ablation variant (1.32× / 1.52×). The
+migration test (saving over 10 steps vs measured move cost) does not account
+for the noise of the measured loads. Option: require the predicted saving to
+exceed the measured load noise (e.g. 2 standard deviations over recent
+cycles).
+
+### D-050 · 2026-10-24 · 🟡 Communication: aggregation, overlap, fused collectives
+**Why:** communication is 80–99 % of per-rank time on the cluster (every run
+since 2026-10-23); balancing and approximation only work on the remainder.
+**Applied (each part has a switch, default on):**
+1. `--aggregate 1`: one halo message per neighbour rank per stage (all faces
+   to that rank, ordered by the receiving block id and face on both sides),
+   not one per block face. WSL: halo messages 13,226 → 7,002 (Navier 6 ranks),
+   29,564 → 16,338 (12 ranks).
+2. `--overlap 1`: the exchange is split into begin/end
+   (`domain_exchange_begin/_end`); every block's interior cells (no ghost
+   reads) are computed into a scratch buffer while messages are in flight,
+   with `MPI_Testall` between blocks (messages above the eager limit only
+   progress inside MPI calls; without it the overlap made WSL 2–8 % slower);
+   the boundary ring follows the exchange. Solver kernels gained
+   `*_update_part(…, PART_INTERIOR | PART_RING | PART_ALL)`; results are
+   bit-identical to one full sweep.
+3. `--fused-collectives 1`: per step, one `MPI_Allgather` carries loads,
+   block counts/bytes, error sums, migration counts and rank 0's cycle time
+   (replaces the error `MPI_Reduce`, the load `MPI_Allgather` and the telemetry
+   `MPI_Reduce`); every rank computes the same decision (proposed, greedy,
+   diffusion; identical inputs, so no `MPI_Bcast` of the plan; hybrid-ai still
+   broadcasts, its model runs on rank 0); the "approximation applied" flag
+   rides on the table-sync `MPI_Allreduce` (was an extra `MPI_Bcast`); the
+   per-step `MPI_Barrier` is kept only at the warm-up step to start the timer.
+   Collectives per step: 7 → 2 (Allgather + Allreduce). They cannot be one:
+   the decision needs the gathered loads and the next halo exchange needs
+   the tables after the decision is executed.
+New metrics `METRIC_HALO_MESSAGES`, `METRIC_OVERLAP`, `METRIC_HALO_AGGREGATE`,
+`METRIC_FUSED_COLLECTIVES`. Ablation variants `legacycomm` (proposed) and
+`baseline-legacycomm` (all three off) give the cluster A/B.
+**WSL results:** 48/48 comparisons (2 workloads × 6/12 ranks × 3 seeds × 4
+modes) bit-identical to the legacy mode (final L2 = 0); all balancers finish
+with replicated decisions, migration-only physics identical; validation
+unchanged. Wall time within ±5 % of legacy in every mode, over shared memory
+and over TCP loopback (0.98–1.03×), while measured communication time falls
+5–25 % (TCP loopback): WSL latency is 1–20 µs, so there is little to save; the
+effect has to be measured on the cluster (300 µs).
+
+### D-051 · 2026-10-28 · 🟡 Network changed: D-Link removed
+The author removed the D-Link 100 Mbit/s switch; the nodes now use the
+institute network (same `cl0` addresses). Measured: 65 µs, 87 MB/s between
+nodes (was 300 µs, 10.8 MB/s). Runs before 2026-10-28 are a different
+network regime and are not comparable; the paper uses both as two measured
+regimes (analysis/CLUSTER_RUN_2026-10-28.md).
+
+### D-052 · 2026-10-28 · ✅ Architecture frozen; paper built from the data
+**Author's request:** analyse where the work stands and move to the end goal
+before the submission date. **Decision:** no new mechanisms; the final
+architecture (v7) is the current code: measured-cost hybrid engine with
+noise gate, shadow-verified error control with accumulated budget,
+carbon-aware budget, SL-HLB-RL, D-050 communication layer, contiguous pinned
+placement. **Paper:** `paper/slhlb_paper.tex` (IEEE conference, 6 pages,
+compiles with pdflatex); every number, table and figure is generated by
+`scripts/make_paper_figures.py` from `paper/data/` (copies of the
+2026-10-28 fast-network run and the 2026-10-23 18:30 slow-network run).
+Claims were checked against the tables; known weaknesses are stated in the
+paper (slow-network data from the earlier code version, noise gate too strict
+on the fast network, mixed CO₂ effect, three nodes). Open for the author:
+author list, venue, reference check (all entries are published works; verify
+pages), optional controlled re-run of the slow regime with `tc` throttling
+on the nodes.
+
+### D-053 · 2026-10-28 · 🟡 SL-HLB chooses a strategy per cycle (plan-level cost model)
+**Why (author):** the hybrid did not dominate: on the fast network plain
+greedy migration beat it on Navier–Stokes by up to 1.6×, because the engine
+moved at most one block per cycle and the noise gate blocked useful moves.
+Goal (author, with a one-month extension): a hybrid that matches or beats the
+best single strategy in every configuration.
+**Applied:**
+1. `evaluate_plans()` builds the greedy plan, the diffusion plan and the best
+   single move, replays each on the measured rank loads (predicted gain of
+   the maximum load) and charges every move its measured transfer cost along
+   the critical path (net = HORIZON × gain − cost). Approximation keeps its
+   α-weighted benefit. SL-HLB runs the ungated plan with the largest positive
+   net if it beats approximation, else approximates if that passes the gate,
+   else does nothing. `METRIC_STRATEGY_*` counts the choices.
+2. Noise gate revised: the first version (variance of each rank's total load)
+   was inflated by our own moves and by AMR and blocked almost every plan
+   (trace: greedy plans with net 10× the approximation benefit gated). Now each
+   block keeps an EMA variance of its measured step time; a rank's noise is
+   the sum over its blocks (carried in the fused allgather and with migrated
+   blocks); every action, approximation included, needs gain > K σ.
+3. SL-HLB-RL: 5 actions (greedy plan, diffusion plan, single local-first move,
+   approximate, none) and a 7-value state (the 4 measured features + the
+   evaluator's predicted nets of greedy, diffusion, approximation).
+   `ai_engine`, `online_trainer.py`, `init_policy.py`, `rl_agent.py` updated
+   (`STATE_DIM`, `N_ACTIONS` in one place); experience rows `s0..s6,action,
+   n0..n6,…`; learning history counts actions by name.
+4. `network_regime.sh slow|fast|status`: `tc netem` on `cl0` of every node
+   (100 Mbit/s, 150 µs one-way) so both network regimes can be measured with
+   the same code.
+**WSL check (12 ranks, 100 steps, 2 seeds; single runs):** SL-HLB now picks
+greedy plans early and no action once the imbalance is within noise; Navier
+2.46 / 2.97 s vs greedy 2.67 / 2.62 s, diffusion 2.61 / 2.60 s, baseline
+3.54 / 3.81 s; heat 0.81 / 1.01 s vs greedy 0.90 / 0.97 s, baseline 0.87 /
+0.88 s; migration-only physics unchanged (final L2 = 0). Trainer round trip
+with the new format verified (ONNX [1,7] → [1,5]).
+
+### D-054 · 2026-10-28 · 🟡 Sequential noise test; SL-HLB-RL learns over horizons with guidance
+**Measured (D-053 runs, analysis/CLUSTER_RUN_2026-10-28b.md):** analytic
+SL-HLB never significantly slower than the best single strategy in 18 of 20
+configurations (slow network 6 wins / 4 matches / 0 losses; fast 2 / 6 / 2);
+SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
+**Applied:**
+1. Noise test: threshold = K sqrt(var_noise × 1/3 / n) — 1/3 because decisions
+   use EMA costs (weight 0.5), n = consecutive cycles with the same hot rank.
+   The previous threshold (one sample's noise) blocked persistent real
+   imbalances (WSL trace: 10–20 % gains gated for tens of cycles).
+2. SL-HLB-RL: reward over the next 5 decisions of the same run (one-step
+   reward penalised every migration); experience appended over the campaign
+   with an episode id per run (was overwritten each run); guided exploration:
+   with probability 0.5 × 0.97^updates (≥ 0.05) the analytic choice is executed
+   and logged (`METRIC_RL_GUIDED`); the trainer writes `ai_models/rl_updates.txt`,
+   reset by the suite with the neutral policy.
+**WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
+workloads); experience accumulates across runs; trainer counts updates.
+
+### D-058 · 2026-10-29 · 🟡 SL-HLB-RL = strategy selection across repeated runs
+**Author's request:** option (b) of D-057 — learned selection of which strategy
+to follow, with the analytic engine as one arm — plus the move-time fix.
+**Tried first (WSL), rejected:** window-level selection (UCB1 over 10-step
+windows within a run). Every arm scored alike (12-rank Navier, 3 contexts:
+means within ±8 %) and selector runs were slower than plain SL-HLB
+(2.49–2.83 s vs 2.28 s): an arm switched in mid-run is credited with the
+balance its predecessor left — the same credit problem as D-056's bandit,
+one level up.
+**Applied:** `src/select.{h,c}`, default `--learner select` (`model`, `ac`
+kept). Arms: SL-HLB, migration-only SL-HLB, approximation-only SL-HLB,
+diffusion, greedy, no balancing. One arm per run; reward = full-resolution-
+equivalent cell updates per second after warm-up (coarse blocks counted at
+full resolution, so approximation cannot score by doing less work; gathered
+as `equiv`, EXT 11). Statistics per job context (workload, ranks, blocks per
+side, network class fast/slow at 30 MB/s) in `ai_models/select_state.txt`;
+unvisited arms first (SL-HLB, migration only, approximation only, none,
+diffusion, greedy), then the arm with the best mean, every run updating its
+mean. Safe exploration: a non-best arm whose running throughput falls below
+0.7 × the best mean after 10 steps records that partial reward and hands the
+rest of the run to the best arm. Every rank runs the selector on the same
+gathered data; no extra per-step communication with fused collectives.
+**Training runs:** before the measured hybrid-ai trials of a configuration the
+drivers (`run_workload1_experiments.py`, `compare_baselines.py`,
+`run_paper_experiments.py` via `mpi_launch.train_selector`) run untimed
+training runs on seeds 2000+k until the context holds `SLHLB_SELECT_TRAIN`
+runs (default 6, one per arm), logged to `results/select_training.csv`. The
+measured trials are therefore "after 6 runs of the same job"; the paper must
+say so and show the training curve.
+**Move-time fix:** `migrate_block` times a move from the end of the two-phase
+handshake (sender after `READY`, receiver after the header), not including the
+wait for the partner. `comm_time` is unchanged (total).
+**Check (WSL, 12-rank Navier, 100 steps, same seed):** references baseline
+3.19 s, SL-HLB 2.63 s, diffusion 2.55 s, migration-only 2.67 s,
+approximation-only 3.89 s. Ten selection runs: six exploration runs
+(approximation-only aborted after 10 steps, 3.57 s), then migration only in
+runs 7–10 (2.37, 2.37, 2.67, 2.50 s). Heat 6 ranks via the driver: arms
+within 3 % of each other, selection alternates among the near-equal ones.
+**Not verified:** cluster, both regimes.
+
+### D-057 · 2026-10-29 · ❓ Per-cycle choice is myopic; options for the next step
+**Measured (D-056 runs, analysis/CLUSTER_RUN_2026-10-29.md):** analytic SL-HLB
+best fixed strategy overall (1.113×, worst 0.89×) but significantly behind pure
+migration for Navier on the fast network (3 cells); the calibrated learner
+1.041× (actor-critic 0.766×), 2.12× at fast Navier 6 ranks. In every losing
+cell a pure strategy (migration only, approximation only, diffusion) beats the
+per-cycle mixture: migration's benefit lasts, approximation's ends with its
+budget, but both are valued over the same 10-step horizon; diffusion's small
+moves each fail the gate. Learned move cost is above the 3× clip, partly a
+timing bias (the timer includes waiting for the partner before the handshake).
+Options: (a) asymmetric horizons (migration: remaining persistence of the
+imbalance; approximation: steps until its budget is spent) and a corrected
+move-time measurement; (b) learning which strategy to follow over windows and
+across repeated runs of the same job (online algorithm selection with the
+analytic engine as one arm), which removes the per-cycle credit problem.
+
+### D-056 · 2026-10-29 · 🟡 SL-HLB-RL = online-learned calibration of the cost model
+**Author's request:** replace the actor-critic with a learned outcome model.
+**Tried first (WSL), rejected:** a residual contextual bandit (LinUCB) on the
+end-to-end step-time reward. It learned to do nothing (100 % "no action" by
+the 7th run, Navier back to baseline speed): decisions every cycle have
+overlapping 5-step outcome windows, so "no action" collected the credit of
+earlier moves while each move paid its own cost — a credit-assignment
+failure of the one-step bandit setting, not a tuning problem.
+**Applied:** `src/calib.{h,c}`. The plan evaluator's two predictions are
+measured right after each action and attributed to it alone: move cost (the
+critical-path move time of that step, carried in the fused allgather as
+`mig_time`) and gain (drop of the maximum rank load 3 steps later, used only
+if no other action ran in between). Per target — gain of greedy, diffusion,
+single move, approximation; move cost — a ridge regression (λ = 10, exact
+Sherman–Morrison updates) on the 7-feature state learns measured / predicted
+(prior 1). SL-HLB-RL decides with the corrected predictions through the same
+`choose_proposed()` (UCB 0.2 on the gain ratios), so it starts as the
+analytic engine and diverges only on evidence. State persists over a campaign
+(`ai_models/calib_state.txt`, reset by the suite); `results/calib_log.csv`
+logs every sample. Metrics `METRIC_CALIB_SAMPLES`, `METRIC_CALIB_RATIO_*`,
+`METRIC_LEARNER`. `--learner ac` keeps the actor-critic (ablation `rl-ac`;
+`rl-model` is the default).
+**WSL (8-run campaign):** learned move cost 2.3–2.7× the probe prediction
+(handshake, allocation, resizing not in the probe); realised gains 0.2–0.9 of
+predicted. Speed at parity with analytic SL-HLB (Navier 2.66 vs 2.55 s, heat
+0.96 vs 0.99 s; single runs).
+
+### D-055 · 2026-10-28 · ✅ Dominance reached by the analytic engine; RL is the open item
+**Measured (D-054 code, both regimes, analysis/CLUSTER_RUN_2026-10-28c.md):**
+SL-HLB is never significantly slower than the best single strategy picked per
+configuration (20/20; 8 significantly faster); over all 20 configurations it is
+the only fixed strategy faster than no balancing (geometric mean 1.094×, worst
+0.85×; diffusion 0.684× / 0.16×, greedy 0.259× / 0.03×); final error ≤ 1.4 × 10⁻³.
+SL-HLB-RL learns (reward −12 → −2.6 fast, −40 → −1.6 slow) but its actor-critic
+policy collapses (entropy → 0.00) on data dominated by "no action"; 0.766×
+geometric mean. Open: replace policy-gradient learning by a sample-efficient
+learner (to be decided with the author).
+
+---
+
+## Infrastructure
+
+### D-001 · 2026-10-22 · ✅ Bare-metal cluster is the only target
+WSL2-specific behaviour is removed or made opt-in: the 300 µs per-migration
+"vSwitch" sleep now needs `SLHLB_EMULATE_VSWITCH=1` (it used to be on unless
+`SLHLB_CLUSTER_MODE` was set, and `test_cluster_network.sh` never forwarded
+that variable to remote ranks, so workers slept on every migration);
+`--oversubscribe` is used only when no hostfile is given.
+
+### D-002 · 2026-10-22 · 🟡 Measured network model instead of WSL2 constants
+`VSWITCH_LAT = 0.8 ms`, `BW_WSL2 = 625 MB/s` and the hand-written latency
+matrix (rank 3 "15× away") are replaced by a start-up MPI ping-pong (rank 0 ↔
+first rank on another node: 8 B latency, 73 KB bandwidth) and a node-aware
+matrix (1.0 across nodes, intra/inter ratio within a node). The cost model now
+reflects the real link. `METRIC_NET_*` record the measured values. First
+cluster measurement (2026-10-22): ~300 µs latency, ~10.4 MB/s, i.e. the
+router's 100 Mbit/s ports, not gigabit. The old WSL2 constants overstated
+bandwidth 60×.
+
+### D-003 · 2026-10-22 · ✅ Two-phase migration handshake (deadlock fix)
+Old protocol: src sent header + payload; dest received only if it had a free
+slot, src sent only if it had a block. Either mismatch left one side blocked
+forever once the payload (73–295 KB) exceeded the TCP eager limit, which is
+the normal case on the cluster. New `migrate_block()`: dest→src READY flag,
+then header-or-sentinel, then payload. Every path posts the message the peer
+waits for. Migrations are counted by the sender on success
+(`METRIC_MIGRATIONS` was rank 0's count of *decisions*, including cancelled ones).
+
+### D-004 · 2026-10-22 · 🟡 Greedy and diffusion baselines actually run
+They were dead code: the dispatcher returned "no move" for both, so they were
+identical to `baseline` (verified: 0 migrations, 0 bytes). Wiring them in as-is
+would have been worse: each file redefined `PerfState` with a different field
+layout (memory corruption), and diffusion's loop let balanced ranks leave
+early while others stayed in `MPI_Barrier`/`MPI_Allreduce` (deadlock). Both
+are now pure planners (`balancers.h`) that rank 0 runs; moves execute through
+the D-003 handshake. Greedy also re-used stale pressures every round (planned
+the same move ten times); it now updates its copy after each move.
+
+### D-005 · 2026-10-22 · 🟡 Zoltan path fixed
+* A rank with zero blocks returned before the collective `Zoltan_LB_Partition`
+  → every other rank hung. Zero-object ranks now participate.
+* Only rank 0's own exports were considered, and then a *different* (Hilbert)
+  block was sent. Now each rank nominates its heaviest export; `MPI_MAXLOC`
+  picks the cluster-wide winner, and exactly that block moves.
+* `Zoltan_Create`/`Destroy` (collective communicator dup) ran every step; now
+  once per run. Arrays are freed with `Zoltan_LB_Free_Part`. Per-step stderr
+  logging on every rank removed.
+
+### D-013 · 2026-10-22 · ✅ MPI transport pinned, one source of truth
+`cluster_env.sh` (shell) and `scripts/mpi_launch.py` (Python) build every
+mpirun command: `--mca pml ob1 --mca btl tcp,vader,self`, `btl/oob_tcp_if_include
+<subnet>`, `plm_rsh_no_tree_spawn 1`, `--wdir`, `-x` for `SLHLB_*`.
+Reason: Ubuntu's Open MPI prefers UCX, which ignores `btl_tcp_if_include`;
+subnet pinning works whatever the NIC is called; the subnet `172.1.46.0/24` was
+hard-coded in six places. Timeouts now SIGTERM `mpirun` first so remote ranks
+die with it.
+
+### D-014 · 2026-10-22 · ✅ Hostfile slots: 24 → 20 (wrong) → 24 (corrected)
+First changed to 20 based on `results/system_info.txt`, which turned out to
+describe an older single machine (`ailab`, i9-10900X, 20 threads), not the
+cluster. `lscpu` on all three cluster nodes: **i9-12900, 8 P + 8 E cores,
+24 threads**, so the original `slots=24` was right and is restored (72 slots).
+`slots=16` gives one rank per physical core. The hybrid P/E design means
+per-rank speed really differs within a node (see ARCHITECTURE §1).
+Node 2's IP: README said `.154`, the hostfile `.155`; the author set
+`172.1.46.66`, which later changed to `.107` mid-run (see D-025). Both workers share the hostname `ritadmin`; the
+author chose to keep it (MPI addresses nodes by IP).
+
+### D-015 · 2026-10-22 · ✅ Build: rpath, C++17, header dependencies
+`ai_engine.cpp` is compiled with `g++ -std=c++17` (it was compiled with
+`-std=c11`). The binary carries `-Wl,-rpath` to ONNX Runtime, so remote ranks
+do not depend on `LD_LIBRARY_PATH` being forwarded. Headers are dependencies.
+
+### D-016 · 2026-10-22 · ✅ `make clean` keeps results
+`make clean` deleted `results/*.csv|json`, and `cluster_node_setup.sh` runs
+`make clean`, so re-running setup on the master wiped experiment data. Result
+deletion is now the explicit `make clean-results`.
+
+### D-017 · 2026-10-22 · ✅ Python only on the master; CPU-only PyTorch
+Workers never run Python (rank 0 and the trainer live on the master), so setup
+skips the venv there (`--full` overrides). PyTorch comes from the CPU wheel
+index (the default index pulls multi-GB CUDA builds).
+
+### D-018 · 2026-10-22 · ✅ Windows-safe packaging and node consistency
+`package_cluster.py` (replaces `package_for_baremetal.py`) writes only
+`slhlb_cluster_package.tar.gz`, normalises text to LF, sets 0755 on scripts
+and embeds `PACKAGE_MANIFEST.txt`. Several sources had CRLF endings.
+`test_cluster_network.sh` and the suite compare a source fingerprint and the
+Open MPI version on every node and refuse to run on a mismatch, because each node
+compiles its own binary and a stale node otherwise goes unnoticed.
+
+### D-019 · 2026-10-22 · ✅ RAPL permission persists across reboots
+Since CVE-2020-8694, `energy_uj` is root-only; the old `chmod` was lost on
+reboot. A `systemd-tmpfiles` rule re-applies it. RAPL deltas now handle
+counter wrap-around (`max_energy_range_uj`).
+
+## Model / algorithm (these change numbers)
+
+### D-006 · 2026-10-22 · 🟡 Feedback optimiser uses per-cycle ΔT
+`tune_alpha()` received `now − wall_start` (cumulative, monotonically
+increasing), so ΔT > 0 on every step and α could only rise until the L2 guard
+or `alpha_max` stopped it. It now compares the duration of the current cycle
+with the previous one, as the paper describes.
+
+### D-008 · 2026-10-22 · 🟡 Carbon accounting
+* Charged cumulative energy every step (quadratic over-count). Now the per-step
+  increment.
+* Only `proposed`/`hybrid-ai` were charged at all; every baseline reported
+  0 g CO₂. All balancers are now charged; only the *policy* is SL-HLB specific.
+
+### D-009 · 2026-10-22 · 🟡 RL state uses the imbalance ratio
+The RL "load" feature was the raw pressure (~10⁴), normalised by `/2.5` and
+clipped at 0.9. Every logged sample had `s_load = 0.900000`: the policy never
+saw load. It now receives hot/mean pressure. The `(hot==1) ? 2 : 1` factor
+belonged to the fake WSL2 topology and was removed.
+
+### D-010 · 2026-10-22 · 🟡 Seeded, independent trials
+`rand()` was never seeded, so every trial replayed the same RL action
+sequence and the "10 trials" were not independent. `--seed` (drivers pass
+1000+trial) or `SLHLB_SEED`; per-rank streams; `METRIC_SEED` is recorded.
+
+### D-011 · 2026-10-22 · ✅ Online learning race conditions
+* A new trainer was spawned every 20 steps even if the previous one was still
+  running → concurrent writers of the weights/ONNX. Now `flock -n` (one at a time)
+  and `nice -n 19` (it shares the master with MPI ranks).
+* All 60 ranks rebuilt an ONNX Runtime session every 5 steps; only rank 0 uses
+  it. Now rank 0 only, and only when `rl_agent.onnx`'s mtime changes.
+* Weights, ONNX and the experience buffer are written to temp files and
+  `os.replace`d. The ONNX is saved self-contained: the live model referenced
+  `rl_agent_temp.onnx.data`, which the next export overwrote in place.
+* Log appends (`>>`) instead of keeping only the last cycle.
+
+### D-012 · 2026-10-22 · ✅ Honest AI labelling
+In the default ONNX build, the PINN gate is a damping + max-value heuristic
+and the GNN picker returned block 0 unconditionally. The GNN stand-in now
+picks the highest-predicted-load block (🟡 small behaviour change), and the
+engine prints that both are heuristics. The paper should not describe the
+ONNX build as running a neural PINN/GNN.
+
+---
+
+## Open decisions (❓ need the author's call)
+
+### D-007 · 2026-10-22 · 🟡 Imbalance is workload-driven (heat and Navier–Stokes)
+**Decision (author, 2026-10-22): option 1.** `gv()` now applies a zero-flux
+(Neumann) boundary, and the default speed model is `uniform`. `legacy` remains
+available only to reproduce pre-2026-10-22 runs.
+
+**Result (WSL harness, 4 ranks, 25 steps, seed 7):**
+* *Heat:* rank pressures start at 41 472 / 6 912 / 41 472 / 6 912 (hot blocks
+  on ranks 0 and size/2) and shift as injected hotspots refine blocks. Every
+  balancer now acts: greedy 14, diffusion 7, Zoltan 9 steady-state
+  migrations; proposed 93 approximations. Wall time: baseline 6.96 s vs
+  proposed 4.51 s, diffusion 4.95 s, Zoltan 4.80 s, hybrid-ai 5.08 s,
+  greedy 5.92 s. Caveat: `inject_hotspot` hits one block on *every* rank every
+  8 steps, so by about step 24 every block reaches 192² and the imbalance is gone.
+  Runs longer than ~25 steps spend their tail balanced. **Fixed 2026-10-22:**
+  `--hotspots rotate` (default) injects on one rank per interval, cycling
+  through ranks (and nodes), so imbalance keeps appearing; `--hotspots all`
+  restores the legacy behaviour; `METRIC_HOTSPOTS` records it.
+* *Navier–Stokes, first attempt:* the boundary change alone did nothing.
+  Every block was still 192² from step 0, because the solver pins each block's
+  lid row to u = 1 (data 1000) next to an interior of ~10, so the whole-block
+  range test fired everywhere.
+* *Navier–Stokes, fix (author, 2026-10-22):* `navier_should_refine()` tests
+  the velocity range of the interior only, skipping a rim of N/8 cells where
+  the lid and wall layers live, against `NAVIER_REFINE_THRESHOLD = 0.01`.
+  Calibrated with the real solver over 150 sub-steps: uniform blocks
+  ≤ 0.0030 (48²) / 0.0015 (96²); hot blocks and hotspots ≥ 0.027 (worst case:
+  96² hotspot at sub-step 150). Range, not neighbour difference, so the test is
+  unchanged by refinement. Result (4 ranks, 25 steps): pressures now follow
+  the same trajectory as heat; wall time baseline 35.0 s vs Zoltan 25.0 s,
+  diffusion 25.6 s, greedy 30.2 s, hybrid-ai 30.5 s, proposed 34.9 s (see D-024).
+
+**Original finding.** With the old boundary condition (`gv()` returns 0 outside a
+block) and `REFINE_THRESHOLD = 0.08`, *every* block (even uniform 10.0 ones)
+refines to 192² within two steps. All ranks then carry identical load
+(observed: 110 592 on every rank). In the WSL2 build the **only** imbalance
+came from `my_speed = 2.0` on rank 1, a fictitious "fast VM". On identical
+bare-metal nodes that is not real: greedy/diffusion moved blocks toward rank 1
+and real wall time *increased* (WSL test harness, 4 ranks, 20 steps: baseline
+7.5 s vs greedy 10.2 s / diffusion 9.8 s), because rank 1 is not actually faster.
+
+**Options considered:**
+1. *Make imbalance physical (recommended).* Use a zero-flux boundary so uniform
+   blocks don't refine. Imbalance then comes from hot blocks, injected
+   hotspots and AMR, which is the paper's actual story. Run with `uniform`.
+2. Keep `legacy` and state in the paper that heterogeneity is emulated.
+3. `measured` speeds: real, but the nodes are identical, so it mostly
+   measures noise and master-node contention.
+
+### D-020 · 2026-10-22 · 🟡 Time-based cost model; proposed now migrates (fixed)
+**Fix (author: "complete all proposed changes", 2026-10-22):** `hybrid_decision()`
+uses a measured, time-based model by default (`--cost-model measured`):
+* inputs refreshed every step on rank 0: measured seconds per unit of
+  predicted load (global compute time / global load, one `MPI_Allreduce` of 2
+  doubles, paid only by `proposed`), block counts per rank, the relative
+  cost of an approximate block (heat 7/(7+3·100); Navier from the 100/α budget);
+* migrate→t benefit = critical-path gain × t_load × 10-step horizon; cost =
+  latency + 8·block/bandwidth (measured), × carbon scale;
+* approximation benefit = `(1 − 1/α)` × its critical-path gain × t_load × horizon,
+  the same error-budget term as the paper's original `C_err`;
+* migrate if its net benefit is positive and beats approximation, else
+  approximate. The unconditional "approximate at ≥ 6 ranks" shortcut no longer
+  applies in this mode.
+A first version weighted approximation by α instead of `(1 − 1/α)`; it still never
+migrated, because without a precision price approximation looked free.
+`--cost-model legacy` restores the old engine exactly (checked: 0 migrations).
+**Result (WSL harness, 30 steps, seed 7):** proposed vs baseline: heat 4 ranks
+4.47 → 2.01 s (2.2×), 8 ranks 6.37 → 4.24 s (1.5×); Navier 4 ranks 25.0 →
+11.9 s (2.1×), 8 ranks 26.6 → 18.0 s (1.5×); 15–16 migrations and 52–80
+approximations per run; Navier divergence 0.0275 → 0.0238 (lower). WSL moves
+blocks almost for free; on the 100 Mbit/s cluster each 192² block costs
+~28 ms, so the real mix must come from the cluster run.
+
+**Original finding:**
+**Confirmed on hardware (2026-10-22):** proposed made 0 migrations in all 36
+of its cluster runs.
+
+`E_saved = load_delta × 1e-12 J` (load in cells², not FLOPs) vs migration cost
+`bytes × dist × 8e-7 J/B` (~0.01–0.06 J per block). The saving is about 6 orders
+of magnitude smaller, so `hybrid_decision()` always picks approximation. The
+engine therefore never exercises its migrate path. 8e-7 J/byte is also ~20×
+higher than a GigE NIC's energy per byte. Recalibrating (FLOPs per cell ×
+steps horizon, NIC energy from RAPL or datasheet) changes the paper's core
+results, so it was **not** changed.
+
+### D-021 · 2026-10-22 · 🟡 Fixed sub-steps per cycle (fixed)
+**Fix:** `STEPS_PER_CYCLE = 2` at every rank count; `--substeps N` overrides,
+`--substeps adaptive` restores the legacy 3/2/1 heuristic.
+`METRIC_SUBSTEPS` records the value. Work per rank per step is now
+independent of the rank count, so cross-rank-count comparisons are valid.
+Runs at < 8 ranks do 2/3 of the old work per step, and runs at ≥ 12 ranks do 2×.
+
+**Original finding:**
+Sub-steps per cycle drop from 3 → 2 → 1 at 8 and 12 ranks (a WSL2
+oversubscription workaround). Work per rank therefore changes with the rank count, so
+"speedup vs ranks" is not strong scaling. Balancer-vs-balancer comparisons at
+a fixed rank count are fine. `--substeps N` pins it; recommended for scaling plots.
+**Confirmed on hardware (2026-10-22):** baseline Navier takes 33 s at 6 ranks
+but 11.6 s at 12 ranks, only because sub-steps drop from 3 to 1.
+
+### D-022 · 2026-10-22 · ✅ Superseded by D-025
+`172.1.46.0/24` turned out to be the college network's own addressing (the
+D-Link only switches; its DHCP is disabled), not a LAN set up by us. MPI now
+uses a private `192.168.250.0/24` subnet instead (D-025).
+
+### D-025 · 2026-10-22 · 🟡 Node IPs are not stable → private static cluster subnet
+Node 2 has had four addresses (`.154`, `.155`, `.66`, `.107`). On 2026-10-22
+it changed from `.66` to `.107` *during* `run_cluster_suite.sh`. Every run
+then failed in about 3 s with exit 255 (`ssh: … No route to host`, "ORTE was
+unable to reliably start one or more daemons"). The suite's pre-flight
+check caught it on the next start. `cluster_hosts` is updated to `.107`.
+
+It changed again to `.116` later the same day (fifth address).
+
+**Cloned-image hypothesis ruled out (2026-10-22):** the two workers have
+different `/etc/machine-id`s (`5967…032c` vs `d5c0…e1`), so the router is
+not confusing them. Node 2 is simply losing and re-acquiring its DHCP lease;
+its NetworkManager log (`journalctl -u NetworkManager | grep -i dhcp`) would
+show why (short lease, link drops, NIC power saving). Node 2 also has
+libvirt (`192.168.122.1`) and Docker (`172.17.0.1`) interfaces; subnet
+pinning keeps MPI off them.
+
+**Real cause (author, 2026-10-22):** the D-Link's DHCP is disabled; it is a
+plain switch whose LAN 1 connects to the college network. The `172.1.46.x`
+addresses come from the **college DHCP server**, which serves the whole lab
+and reassigns freely. Picking a static `172.1.46.x` address ourselves could
+collide with another lab PC, and the D-Link cannot reserve addresses.
+
+**Decision:** each node gets a second, static address on its NIC in a
+private subnet that only the cluster uses: master `192.168.250.1`, workers
+`.2` and `.3` (`nmcli connection modify … +ipv4.addresses`, method stays
+`auto`; steps in README). The college address keeps working for internet.
+All nodes share the D-Link switch (one Ethernet segment), so they reach each
+other directly on the private subnet. `cluster_hosts` lists the private
+addresses; `cluster_env.sh` / `mpi_launch.py` derive the MPI subnet from line 1
+(`192.168.250.0/24`), so no code change was needed.
+Alternative if the lab allows it: ask college IT for MAC-based DHCP
+reservations.
+
+**Follow-up: MPI cannot use a second address (2026-10-22).** With
+`btl/oob_tcp_if_include 192.168.250.0/24`, the 6-rank smoke test hung:
+"inbound MPI TCP connection … from an IP address that is unexpected … Source
+IP 192.168.250.2, Known IPs of peer: 172.1.46.116". Open MPI 4.1 records
+only the **first** IPv4 address of each card (the college DHCP one), while
+the kernel used the private address as the source. **Fix:** pin MPI by
+**card name** (`MPI_IF`, auto-detected as the card carrying the cluster
+subnet; override `SLHLB_MPI_IF`), in `cluster_env.sh` and
+`scripts/mpi_launch.py`. `test_cluster_network.sh` now checks that every
+node's cluster address is on a card with that name.
+Result: `cluster_hosts`, SSH and the job launch use the stable private
+addresses; MPI's rank-to-rank traffic uses whatever address each card has
+*when the job starts*. A college IP change between jobs is harmless; one
+during a job fails that job only (logged as FAIL, next trial proceeds).
+**Second follow-up: card-name pinning also hung (2026-10-22).** Same error
+with `if_include eno1`. Which address Open MPI sees first on a card depends
+on the order the addresses were added, and that differed between nodes
+(worker 1's college IP changed after the private one was added). One node
+advertised `172.1.46.x`, another `192.168.250.x`; connecting to a private
+address made Linux use the private source, which the peer then rejected.
+Pinning `eno1` cannot help, because both addresses are on `eno1`.
+**Final decision:** the private address gets its **own virtual card**
+(`cl0`, NetworkManager macvlan on `eno1`, bridge mode) and is removed from
+`eno1`. Every card now has exactly one address, so all nodes advertise
+`192.168.250.x` and MPI runs entirely on the stable private subnet. The
+`MPI_IF` auto-detection picks `cl0` with no code change.
+`test_cluster_network.sh` now fails early if the cluster card on any node has
+more than one IPv4 address. Setup steps: README "Fixed cluster addresses".
+
+**Also fixed:** the runners printed only the last stderr line, which for
+Open MPI is always the `-----` border, so the cause was invisible. They now
+print the real error lines (`stderr_summary()` in `scripts/mpi_launch.py`),
+and `python3 scripts/mpi_launch.py RANKS [args]` runs one diagnostic trial.
+
+### D-026 · 2026-10-22 · ✅ Report measured energy and carbon (fixed)
+**Fix:** the simulator prints `METRIC_CARBON_GRAMS_RAPL` (RAPL J × mean grid
+intensity over measured steps / 3.6e6) and `METRIC_CARBON_INTENSITY_MEAN`.
+`analyze_baselines.py` reports and plots RAPL energy (falling back to the
+modelled value only when RAPL is absent, and labelling which one it used).
+`analyze_workload1.py` gained a "Measured Energy" table with RAPL carbon.
+Checked on the 2026-10-22 cluster results: proposed heat −13.4 % average RAPL
+energy, matching the hand analysis. Also fixed: the bar-chart spacing in
+`analyze_baselines.py` assumed 3 balancers, so groups overlapped with 5.
+The modelled `TOTAL_ENERGY`/`CARBON_GRAMS` remain for bookkeeping only.
+
+**Original finding:**
+First cluster run (`analysis/CLUSTER_RUN_2026-10-22.md`): on heat at 3
+ranks, greedy uses *less* measured energy than baseline (RAPL 685 J vs
+762 J) but its modelled `CARBON_GRAMS` is ~290× higher (244 µg vs 0.85 µg).
+The modelled migration cost (`E_BYTE_MIGRATE = 8e-7 J/byte`, D-020) dominates
+`TOTAL_ENERGY` and carbon for every balancer that moves data. **Recommendation:**
+the paper should use RAPL energy (`REAL_RAPL_ENERGY_JOULES`, measured on all
+3 packages) as the energy result, and derive carbon from it, until the model is
+recalibrated.
+
+### D-027 · 2026-10-22 · 🟡 α controls approximation depth and the migrate/approximate choice (fixed)
+**Update:** with D-020's `(1 − 1/α)` weight, α also changes decisions where the
+trade-off is close. WSL, Navier, 4 ranks, locked α: α ≤ 1.5 → 15 migrations / 52
+approximations; α ≥ 2 → 11 / 58, divergence 0.02373 → 0.02400. On heat the
+migrations are so profitable that α up to 3.5 does not tip them (16 / 80 at
+every α).
+Phase 4 (proposed, Navier, locked α ∈ {1.0, 1.1, 1.2, 1.5, 2.0} at 3/12/24
+ranks) gave identical approximation counts, energy and divergence for every
+α. Three causes: approximation did no work in Navier (D-024, fixed), migration
+is never chosen (D-020, open), and **`--lock-alpha` did not lock**: the carbon
+governor reset `alpha_max` every step and forced α up to 1.5 in carbon-thrift
+steps, and the feedback loop then moved α. Fixed: `PerfState.alpha_locked`
+stops both governors from touching α.
+**Result (WSL harness, proposed, Navier, 4 ranks, locked α, `ALPHA_FINAL` =
+requested):** α 1.0 → 3.5 gives wall 26.5 → 24.3 s, approximate-solve energy
+0.00127 → 0.00040 (−69 %), divergence 0.03790 → 0.03824 (+0.9 %); monotonic
+in between. The sweep now measures a real cost/precision trade-off. Still
+open: the *number* of approximations is the same for every α (93), because α
+does not change which decision is made (D-020).
+
+### D-028 · 2026-10-22 · ✅ Observation: Zoltan is network-bound by its collectives; interval option added
+**Added:** `--zoltan-interval K` (repartition every K steps; default 1 keeps
+the original behaviour, `METRIC_ZOLTAN_INTERVAL` records it). WSL check, heat,
+8 ranks: K=5 → 4.21 s vs 4.47 s at K=1, 5 vs 19 migrations.
+
+Zoltan was the slowest balancer in every configuration (down to 0.34×, up to
++196 % RAPL energy) while moving only 2–5 MB per run (< 0.5 s at 10 MB/s).
+The cost is the collective `Zoltan_LB_Partition` every step over ~300 µs
+links, growing with rank count. This is a legitimate result for the paper
+(global repartitioning on slow Ethernet), not a bug. Reducing the call
+frequency (e.g. every k steps) would be the fair tuning if a reviewer asks.
+
+### D-024 · 2026-10-22 · 🟡 Navier approximation now saves real work (fixed)
+**Fix (author's choice, 2026-10-22):** the approximate Navier step caps the
+pressure-Poisson SOR solve, which is ~99 % of a step's cost (the 48/96/192
+blocks have odd N−1, so the solver never uses multigrid and runs up to 500
+SOR iterations to 1e-8). Approximate budget = `NAVIER_APPROX_ITERS / α` =
+100/α iterations (floor 20), tolerance 1e-6. `Workload1Config` gained
+`pressure_iters`/`pressure_tol` (0 = old defaults, so the solver tests are
+unchanged) and `Workload1State.last_pressure_iters`.
+Measured on the real solver (90 sub-steps, hot block): 100 iterations is
+4.2× (48²) / 5.0× (96²) cheaper per step; divergence rises smoothly as the
+budget shrinks (96²: 0.0394 → 0.0408 at 25 iterations); the flow stays stable.
+The Navier FLOP/energy model now counts ~7 FLOP/cell per pressure iteration
+actually performed (was a fixed 24/cell), and approximate steps are charged
+to the approx bucket. 🟡 Navier `TOTAL_FLOPS`/modelled energy are therefore not
+comparable with earlier runs.
+**Result (WSL harness, 25 steps, seed 7):** proposed vs baseline on Navier
+36.0 s → 24.7 s (1.46×) at 4 ranks, 25.3 s → 17.9 s (1.41×) at 8 ranks;
+divergence +0.4 %. Heat unchanged (baseline 6.4 s, proposed 4.3 s).
+
+**Before the fix, confirmed on hardware (2026-10-22):** proposed ≈ baseline on Navier at every
+rank count (0.98–1.01×, apart from two high-variance points), while it is
+the best balancer on heat.
+
+`solve_navier()` only uses the approximation flag to pick a counter
+(`blocks_math_approx` vs `blocks_full`); the full Navier step runs either way.
+So `proposed` (which approximates instead of migrating) cannot beat baseline
+on Navier wall time (observed 34.9 s vs 35.0 s), while it does on heat, where
+approximation skips the correction kernel. Either give Navier a cheaper
+approximate path (e.g. fewer pressure-Poisson V-cycles) or state in the paper
+that the Navier phase measures migration-based balancing only.
+
+### D-023 · 2026-10-22 · 🟡 RL learns from PINN outcomes (fixed)
+**Fix:** rank 0 reports cluster-wide cumulative PINN attempts/rejections to the
+engine every step (`ai_report_outcome`); each experience row gains
+`pinn_att,pinn_rej` (the outcome that followed the decision). Reward for PINN
+= 5 × (1 − 2 × rejection rate): +5 if all accepted, −5 if all rejected, 0 if
+no attempt; 9-column legacy rows keep +5. The trainer now runs 10 epochs per
+trigger (lr 3e-4, was 1 step at 1e-5) of one-step actor-critic with
+advantage = normalised reward − critic value (was the raw reward). The
+rolling buffer keeps the outcome columns.
+**Check (Windows, synthetic log: PINN 80 % of choices, 90 % rejected):** PINN
+reward −4.0 vs migrate +5; over 3 triggers P(PINN) 0.969 → 0.942, P(migrate)
+0.029 → 0.053; exported ONNX self-contained. WSL hybrid-ai run: all 29 rows have
+11 columns; Navier PINN attempts 52, rejections 52. Learning is gradual by
+design; "PPO" in the class name is historical (it is not PPO).
+
+**Original finding:**
+**Confirmed on hardware (2026-10-22):** hybrid-ai picks PINN in ~29 of 30
+decisions (phase 3: 55 PINN, 3 migrate, 0 math-approx) even though the gate
+rejected 50 of 95 PINN attempts; Navier PINN acceptance is 0 %. The online
+trainer reinforces PINN because PINN always earns +5.
+
+The reward gives PINN +5 regardless of whether the confidence gate rejected
+it, and the "PPO" trainer is a single-step policy-gradient update on
+normalised immediate rewards (no clipping, no GAE). Fine as a prototype; the
+paper should describe it accurately or the trainer should be upgraded.
