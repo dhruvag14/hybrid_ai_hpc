@@ -6,6 +6,18 @@ verified, what is still open. Decision rationale lives in DECISION_LOG.md
 
 ---
 
+## Session 34 · 2026-11-02 · Phase 2: unified budget (D-062)
+
+**Goal (author):** move on to phase 2 (engine fix parked, kept in memory).
+**Done:** `--approx-kind auto` (ratio greedy over FP32, coarse and FP32 →
+coarse with effective ratios incl. shadow cost and measured per-kind errors);
+per-kind metrics; `phase2_check.sh` with an error-budget sweep; summary order.
+**Verified (WSL):** full engine with auto = FP32 choice (error ~1e-9–1e-8);
+forced ablation spends the budget between FP32 and coarse.
+**Not verified:** cluster.
+
+---
+
 ## Session 33 · 2026-11-02 · Engine fix (D-061)
 
 **Goal (author):** fix SL-HLB's engine before phase 2.
@@ -20,6 +32,16 @@ migrations; DECISION_LOG D-061, README, AGENTS.
 **Verified (WSL, one node, emulated slow ranks):** new valuation balances as
 well as legacy with fewer moves; all balancers run; `engine_check.sh` runs.
 **Not verified:** cluster (the network terms only act between nodes).
+**Cluster run 1:** stable (CI ≤ 0.09 s) but almost no moves; legacy faster on
+average with bad outliers. Cause: many equally slow E-core ranks, max-load
+gain ≈ 0 for small plans. **Fix 2:** speed-aware greedy plan up to 64 moves;
+WSL (8 of 16 ranks emulated slow) Navier 3.7–4.5 s vs legacy 6.0–6.7 s.
+**Cluster run 2:** fix 2 no better (block model 0.88–1.18×, almost no moves).
+**Diagnosis:** memory-bandwidth contention: balanced ranks compute at once and
+each runs 50–70 % slower per cell (WSL benchmark Navier 512²: 4.2 → 12.3 ns/cell
+from 1 to 8 copies); compute ≈ 1/4 of the step. Added RANKTAB per-rank timers
+and `contention_check.sh`. **Next:** cluster contention data, then a
+node-bandwidth-aware load model.
 
 ---
 

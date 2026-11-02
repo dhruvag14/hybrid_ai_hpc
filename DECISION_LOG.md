@@ -518,6 +518,45 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-062 · 2026-11-02 · 🟡 Phase 2: one error budget, ratio greedy over both knobs
+**Author's decision:** move on to phase 2; the engine work of D-061 is parked
+(memory-bandwidth-aware load model still to do).
+**Decision:** `--approx-kind auto`. When SL-HLB approximates, the hot rank
+takes, among its blocks that may still spend error (not banned, accumulated
+error below the budget), the item with the largest predicted saving per unit
+of expected per-step error:
+* FP32 on a full block: saving c (1 − r32'), error e32
+* coarse on a full block: saving c (1 − rc'), error ec
+* upgrade FP32 → coarse: saving c/r32 · (r32' − rc'), error ec − e32
+
+c is the measured cost. r' are effective ratios that include the error checks:
+rc' = 0.25 + 1/4 (a full shadow step every 4 steps) = 0.50, and
+r32' = 0.55 + 1/16 = 0.61. The expected errors e are the mean shadow errors of
+each kind over all ranks so far (fused allgather, 5 more doubles; priors
+1e-7 for FP32 and half the error limit for coarse). This is the greedy rule of
+the fractional knapsack: FP32 goes on every block before any block is
+coarsened. The replicated plan valuation predicts the saving with FP32's ratio
+while the hot rank has a free block, else the upgrade's (free-block count per
+rank in the allgather). New metrics: approximations and block-steps per kind,
+upgrades, mean error per kind.
+**WSL (8 ranks, 60 steps, 3 trials; trial 3 has a clean grid, no
+approximation):** full SL-HLB with auto = FP32 (1–5 FP32 blocks, no upgrade),
+end-to-end error 1.3e-9–9.5e-9 against 1.5e-5–3.2e-4 for coarse; Navier
+0.97–1.11 s (FP32 0.84–1.01 s, coarse 1.03–1.12 s, baseline 1.53 s). Under
+the forced ablation (`apxonly`) auto keeps upgrading once every block is FP32
+and spends the budget: heat error 1.2e-4–1.8e-4, Navier 6.5e-4–7.4e-4,
+between FP32 and coarse. Before the error checks were counted in the saving,
+the upgrades were chosen more often (Navier error up to 8.7e-3).
+An item is eligible only if one step of its expected error fits in the
+block's remaining budget (budget − accumulated error); without this, smaller
+budgets still allowed upgrades whose first coarse step alone exceeded them
+(Navier, budget 1e-4: end-to-end error 1.1e-3). With it, WSL Navier
+approximation-only: budget 1e-2 → 4–6 upgrades, error 7.4e-4 / 8.7e-3; budget
+1e-3 and 1e-4 → FP32 only, error 7.9e-8 (a coarse Navier step costs ~1.5e-3).
+**Cluster check:** `phase2_check.sh` (9 variants incl. an error-budget sweep
+for auto, heat/Navier × 8 and 16 per node, seeds 1001/1002/1004/1005).
+**Not verified:** cluster.
+
 ### D-061 · 2026-11-02 · 🟡 Engine fix: plans valued with the real block, core speed and halo cost
 **Problem (phase 1 cluster run, D-060):** at 16 ranks per node SL-HLB made up
 to 75 migrations per run (262 MB over the 88 MB/s network in the worst run),
@@ -553,9 +592,67 @@ heat 1.03–1.06 s, Navier 3.57–3.74 s; new valuation heat 0.63–0.65 s
 moves), Navier 1.52–1.65 s (1–10 moves). On one node moves are cheap and
 there is no off-node halo, so this only checks that the speed-aware valuation
 still balances; the network terms need the cluster.
-**Cluster check:** `engine_check.sh` (baseline, diffusion, migration-only and
-full SL-HLB with legacy and new valuation; heat/Navier × 8 and 16 per node).
-**Not verified:** cluster.
+**Cluster run 1 (2026-11-02, `engine_results_20261102_102231`, fast network,
+5 trials, 60 steps), wall s mean ± 95 % CI (speed-up over baseline):**
+
+| | baseline | diffusion | migonly legacy | migonly blocks | full legacy | full blocks |
+|---|---|---|---|---|---|---|
+| heat 8/node | 0.310 | 0.469 ± 0.138 | 0.277 ± 0.006 (1.12×) | 0.292 ± 0.006 (1.06×) | 0.258 ± 0.020 (1.20×) | 0.269 ± 0.037 (1.15×) |
+| heat 16/node | 0.619 | 0.590 ± 0.004 | 0.574 ± 0.243 (1.08×) | 0.640 ± 0.010 (0.97×) | 0.728 ± 0.165 (0.85×) | 0.641 ± 0.039 (0.97×) |
+| Navier 8/node | 1.525 | 1.320 ± 0.055 | 1.120 ± 0.098 (1.36×) | 1.447 ± 0.023 (1.05×) | 1.376 ± 0.503 (1.11×) | 1.415 ± 0.021 (1.08×) |
+| Navier 16/node | 1.968 | 1.924 ± 0.050 | 1.540 ± 0.431 (1.28×) | 1.877 ± 0.023 (1.05×) | 2.659 ± 0.837 (0.74×) | 1.843 ± 0.089 (1.07×) |
+
+The block valuation removed the bad runs (CI 0.006–0.09 s against up to
+0.84 s; never below 0.965× the baseline; halo time back to the baseline's)
+but moved almost nothing (0.4–9 moves per run) and lost legacy's gains (its
+best Navier 16/node run: 91 moves, 1.08 s = 1.8×). Cause: at 16 per node the
+24 E-core ranks are equally overloaded; the plan gain is the drop of the
+maximum rank load, which hot→cold plans of up to 16 single moves cannot lower,
+so every candidate correctly predicts ≈ 0 gain. (Every SL-HLB variant also
+measures 30–45 % more kernel time than the baseline with the same cell
+updates and RAPL power; not explained yet.)
+**Fix 2:** with the block model the GREEDY candidate is a speed-aware greedy
+plan (`speed_greedy_plan`): repeatedly the most loaded rank's (block,
+destination) that lowers max(source, destination) most, with the block cost
+scaled by destination / source time per cell, the off-node halo change and the
+transfer time spread over the horizon, until the most loaded rank cannot
+improve; up to 64 moves (`MAX_PLAN_SL`; baselines keep 16). `value_plan`
+keeps the planner's block. WSL, 16 ranks with 8 emulated 3.5× slower,
+migration only, 2 trials: Navier 3.65 / 4.54 s (legacy 6.68 / 5.99 s,
+baseline 13.0 s); heat 2.23 / 2.43 s (legacy 2.51 / 1.79 s, baseline 2.56 s;
+oversubscribed laptop, noisy).
+**Cluster run 2 (2026-11-02, `engine_results_20261102_103922`, fast network,
+5 trials):** fix 2 did not help. Migration-only with the block model:
+heat 8/node 1.06× (22.6 moves), heat 16/node **0.88×** (4.8), Navier 8/node
+1.03× (0.2), Navier 16/node 1.03× (0.2); full SL-HLB with the block model
+1.18× / 0.89× / 1.08× / ≈1.03×. Legacy again erratic (0.68–1.23×, CI up to
+0.61 s). Navier at 16 per node: 14 moves during warm-up, then none, no gated
+decisions: the model sees balanced loads while the wall time stays at the
+baseline's.
+**Diagnosis:**
+* Compute is a small part of the step: Navier 16/node ≈ 33 ms per step, of
+  which kernels ≈ 7.6 ms and halo ≈ 12 ms per rank.
+* Kernel time per cell depends on how many ranks compute at once. After the
+  warm-up moves the same cell updates take 50–70 % more kernel time, also at 8
+  per node (identical cores) and in WSL (one node: 200 M cell updates, 24–38
+  ns/cell in the baseline vs 35–60 ns/cell balanced). Benchmark, WSL: Navier
+  n = 512 FP64 4.2 → 12.3 ns/cell from 1 to 8 copies at once (heat 1.0 → 1.4),
+  n = 128 hardly changes (fits in cache). The refined blocks are memory-bound:
+  balancing makes more ranks stream at once, so each gets a smaller share of
+  the node's bandwidth. A per-rank load model (sum of independently measured
+  block costs) cannot predict that; this is why the block model, which trusts
+  it, finds no gain, and why legacy's gains are hit and miss.
+* The AMR indicator (not in the load) costs up to 30 % of compute on ranks
+  with many refined cells (WSL per-rank timers).
+* `ns_per_cell` per rank mixes core speed with block size (large blocks are
+  cheaper per cell), so time per cell is a noisy speed signal.
+**Added for diagnosis:** per-rank step-phase timers and a per-rank table at the
+end of every run (`RANKTAB`: solve, amr, gather, control, decide, exec, compute,
+comm, cells, blocks, ns per cell, node); `contention_check.sh` (benchmark at 1,
+2, 4, 8, 16 copies per node, n = 128/256/512, P vs E).
+**Open:** a node-bandwidth-aware load model (rank time = max(own compute,
+its share of the node's memory traffic / node bandwidth)), calibrated with
+`contention_check.sh`; pending the cluster contention data.
 
 ### D-060 · 2026-11-02 · 🟡 Phase 1: FP32 as an approximation knob; vectorised build
 **Decision:** a second approximation kind, `--approx-kind fp32` (default
