@@ -6,6 +6,35 @@ verified, what is still open. Decision rationale lives in DECISION_LOG.md
 
 ---
 
+## Session 33 · 2026-11-02 · Engine fix (D-061)
+
+**Goal (author):** fix SL-HLB's engine before phase 2.
+**Diagnosis:** phase 1 logs: up to 75 moves and 262 MB migrated per run at 16
+per node, halo time ×1.8–4.3; the valuation used average blocks, uniform core
+speed, no halo cost and no shared links.
+**Done:** block table (one Allreduce), per-rank time per cell, block-level
+valuation with destination speed, off-node halo change and per-node link
+bytes; the valued block is the one moved; `--plan-model legacy`;
+`SLHLB_EMULATE_SLOW` test hook; `engine_check.sh`; summary shows comm and
+migrations; DECISION_LOG D-061, README, AGENTS.
+**Verified (WSL, one node, emulated slow ranks):** new valuation balances as
+well as legacy with fewer moves; all balancers run; `engine_check.sh` runs.
+**Not verified:** cluster (the network terms only act between nodes).
+
+---
+
+## Session 32 · 2026-11-02 · Phase 1 cluster results (D-060)
+
+**Goal (author):** analyse `phase1_results_20261102_095726.tar.gz`.
+**Result:** approximation only, 4 trials with approximations: FP32 1.46× / 1.18×
+(Navier 8 / 16 per node) vs coarse 1.06× / 0.91×; heat coarse faster (1.67× /
+1.77× vs 1.30× / 1.43×) at 10^3–10^4× the error; FP32 end-to-end error 2e-8–7e-7.
+Trial 3 had a clean grid throughout (carbon gate, no approximation). SL-HLB's
+own engine: rare approximations, many migrations at 16 per node, high variance.
+**Not verified:** slow network regime.
+
+---
+
 ## Session 31 · 2026-11-02 · Phase 1: FP32 knob (D-060)
 
 **Goal (author):** start phase 1 (precision knob in the simulator).

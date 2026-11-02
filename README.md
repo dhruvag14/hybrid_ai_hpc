@@ -140,6 +140,7 @@ Simulator flags:
 | `--learner select\|model\|ac` | select | SL-HLB-RL: strategy selection across repeated runs of the same job (D-058), online-learned calibration of the cost model (D-056), or the actor-critic policy |
 | `--noise-gate K` | 2 | proposed moves a block only if the saving exceeds K standard deviations of the measured load difference (D-049); 0 = off |
 | `--error-budget B` | 0.01 | accumulated measured error a block may spend while coarse, then it returns to full resolution for good (D-046); 0 = off |
+| `--plan-model M` | blocks | how SL-HLB values a migration plan: `blocks` (the real block, destination core speed, off-node halo change, shared node links; D-061) or `legacy` (average block, before D-061) |
 | `--approx-kind K` | coarse | what the approximation action does: `coarse` (one level coarser) or `fp32` (same cells in single precision, D-060) |
 | `--ablation X` | none | proposed with one component off: `migonly`, `apxonly`, `noguard`, `nocarbon` (D-045) |
 | `--ref-out F` / `--ref-in F` | – | write / compare final fields for end-to-end accuracy (D-044) |

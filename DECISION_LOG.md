@@ -518,6 +518,45 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-061 · 2026-11-02 · 🟡 Engine fix: plans valued with the real block, core speed and halo cost
+**Problem (phase 1 cluster run, D-060):** at 16 ranks per node SL-HLB made up
+to 75 migrations per run (262 MB over the 88 MB/s network in the worst run),
+total halo time rose from 26 s to 46 s (Navier) and 4 s to 18 s (heat), wall
+time varied 1.05–2.93 s, and heat ran slower than without balancing. The plan
+valuation assumed (1) every move carries the rank's average block, while the
+source then moved its costliest one; (2) a block costs the same on every
+core, wrong with E-cores 2.8–3.7× slower (D-059); (3) a move costs only its
+transfer, while a block placed away from its neighbours' node adds off-node
+halo traffic every step (one Navier face of 128 cells ≈ 0.12 ms per step over
+the network, as much as the block's compute); (4) moves between nodes run in
+parallel, while they share each node's link.
+**Decision (default; `--plan-model legacy` = before):**
+* Block table: one `MPI_Allreduce` per step (SL-HLB and hybrid-ai) gives every
+  rank each block's measured cost (negative = locked) and size; with the
+  replicated owner table every rank values the same plans.
+* Each rank reports its time per cell (measured load / cell updates, FP32
+  blocks weighted 0.55), i.e. the measured speed of its core.
+* For every move of a candidate plan (greedy, diffusion, best single move) the
+  valuation picks the block of the source that lowers max(load source, load
+  destination) most, with its cost scaled by destination / source time per
+  cell and the off-node halo change of both sides and of the neighbours'
+  ranks; a move no block improves is dropped. Execution moves exactly that
+  block (block id in the plan message).
+* Move cost: per-rank transfer time as before, and at least the bytes each
+  node sends or receives over its link / bandwidth.
+* Test hook: `SLHLB_EMULATE_SLOW=k` makes the upper half of each node's ranks
+  k× slower (busy wait after each kernel pass), for testing without E-cores.
+  Never set on the cluster.
+**WSL (one node, 8 ranks, upper 4 emulated 3.5× slower, 3 trials):** baseline
+heat 1.03–1.06 s, Navier 3.57–3.74 s; new valuation heat 0.63–0.65 s
+(5–14 moves), Navier 1.60–1.93 s (0–1 moves); legacy heat 0.58–0.65 s (12–28
+moves), Navier 1.52–1.65 s (1–10 moves). On one node moves are cheap and
+there is no off-node halo, so this only checks that the speed-aware valuation
+still balances; the network terms need the cluster.
+**Cluster check:** `engine_check.sh` (baseline, diffusion, migration-only and
+full SL-HLB with legacy and new valuation; heat/Navier × 8 and 16 per node).
+**Not verified:** cluster.
+
 ### D-060 · 2026-11-02 · 🟡 Phase 1: FP32 as an approximation knob; vectorised build
 **Decision:** a second approximation kind, `--approx-kind fp32` (default
 `coarse` = unchanged). The approximation action then keeps the block's cells
@@ -559,9 +598,34 @@ blocks of 256² do not fit in cache, and halo and bookkeeping are unchanged).
 SL-HLB's own engine (`proposed`) approximates rarely in these short runs
 (carbon gate: no new approximation on a clean grid; α weighting), so its two
 kinds differ little here.
-**Cluster check:** `phase1_check.sh` (5 variants × heat/Navier × 8 and 16
-ranks per node, 5 trials, end-to-end error against the FP64 baseline).
-**Not verified:** cluster.
+**Cluster results (2026-11-02, `phase1_results_20261102_095726`, fast network
+65 µs / 79–90 MB/s, 3 nodes, 5 trials, 60 steps):**
+* Trial 3 (seed 1003) had a clean grid for all 57 timed steps, so no
+  approximation started (D-048 carbon gate, also under `apxonly`); those runs
+  equal the baseline. Knob comparison over the 4 other trials (95 % CI),
+  approximation only, wall-time speed-up over FP64 / end-to-end L2 error:
+
+  | | coarse | FP32 |
+  |---|---|---|
+  | heat, 8/node | 1.67× (0.187 ± 0.014 s) / 3.6e-3 | 1.30× (0.240 ± 0.004 s) / 2.6e-7 |
+  | heat, 16/node | 1.77× (0.348 ± 0.040 s) / 3.3e-4 | 1.43× (0.430 ± 0.032 s) / 6.5e-7 |
+  | Navier, 8/node | 1.06× (1.428 ± 0.061 s) / 4.2e-4 | **1.46×** (1.037 ± 0.049 s) / 2.2e-8 |
+  | Navier, 16/node | 0.91× (2.126 ± 0.088 s) / 3.3e-4 | **1.18×** (1.641 ± 0.148 s) / 2.0e-8 |
+
+  FP32's end-to-end error is 3–4 orders below coarsening everywhere. For
+  Navier FP32 is also faster (coarse Navier blocks hit the error budget after a
+  few steps, per-step error 1.3e-3, and return to full resolution); for heat
+  coarsening is faster at 10^3–10^4× the error. Neither knob dominates: a
+  per-block choice by saving per unit error (phase 2) is justified by data.
+* SL-HLB's engine (`proposed-*`) approximated rarely (0–6 per run) and
+  migrated a lot at 16 per node (up to 75 moves): wall time varies 1.05–2.93 s
+  between trials (Navier) and is slower than the baseline for heat at 16 per
+  node (0.87× coarse, 0.68× FP32). Its two kinds cannot be told apart in
+  these runs: the difference is migration noise, not the knob.
+* At 16 per node every variant is slower than the FP64 baseline at 8 per
+  node (heat best 0.348 s vs 0.312 s; Navier 1.641 s vs 1.513 s): equal work
+  on E-cores (D-059) costs more than the extra cores give. Motivates phase 5
+  (core-type-aware work split) and a speed-aware migration cost model.
 
 ### D-059 · 2026-11-01 · 🟡 New direction: fidelity as a resource; phase 0 checks
 **Author's decision (2026-10-30):** the hybrid-AI engine leaves the main paper.
