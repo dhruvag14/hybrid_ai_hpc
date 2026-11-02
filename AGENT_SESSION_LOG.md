@@ -6,6 +6,33 @@ verified, what is still open. Decision rationale lives in DECISION_LOG.md
 
 ---
 
+## Session 30 · 2026-11-02 · Phase 0 cluster results (D-059)
+
+**Goal (author):** analyse `phase0_results_20261102_092800.tar.gz`.
+**Result:** both checks pass. FP32 1.8–1.9× faster on P-cores, 1.9–2.45× on
+E-cores, error 5e-8 against 3e-4–3e-3 for coarsening; E/P speed ratio 0.27–0.35;
+the unbalanced simulator is slower at 16 than 8 ranks per node (0.78–0.92×).
+**Fixed:** empty `bench.csv` header in `phase0_check.sh` (summary tolerates old
+archives); `bench_precision` size loop broken by `strtok` in `core_type()`.
+**Not verified:** sizes 256/512 on the cluster (bug above); the fix itself on a
+hybrid CPU (WSL has no `/sys/devices/cpu_core`).
+
+---
+
+## Session 29 · 2026-11-01 · New direction, phase 0 (D-059)
+
+**Goal (author):** start phase 0 of the "fidelity as a resource" plan.
+**Done:** `scripts/bench_precision.c` (FP32 / FP64 / coarsening on the
+simulator's stencils, core type per copy), `phase0_check.sh` (cluster: 8 and
+16 copies per node, simulator at 8 and 16 ranks per node, archive),
+`scripts/phase0_summary.py`, Makefile target, package entry; DECISION_LOG D-059.
+**Verified (WSL):** FP32 error 5e-8; 1.9–2.4× faster with -O3 -march=native and
+restrict (only 0.8–1.27× at -O2); restrict also makes FP64 Navier 1.9× faster;
+package builds, script syntax and summary checked locally.
+**Not verified:** cluster (P/E speed ratio, FP32 on i9-12900).
+
+---
+
 ## Session 28 · 2026-10-29 · Strategy selection (D-058)
 
 **Goal (author):** learned selection of which strategy to follow over runs of

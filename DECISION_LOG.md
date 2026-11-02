@@ -518,6 +518,57 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-059 · 2026-11-01 · 🟡 New direction: fidelity as a resource; phase 0 checks
+**Author's decision (2026-10-30):** the hybrid-AI engine leaves the main paper.
+New paper: error-budgeted, carbon-elastic load balancing on heterogeneous
+commodity clusters. Core: per-block precision as a balancing knob, one error
+budget spent online across knobs (ratio greedy), a guaranteed end-to-end error
+bound; evaluation: carbon-elastic fidelity, P/E-core-aware placement, both
+network regimes; halo compression optional. Literature check: speed-aware
+balancing (Charm++) and asynchrony-tolerant stale halos are published, so they
+are not claimed. The D-058 selector stays in the code.
+**Phase 0, check 1 (WSL, `scripts/bench_precision.c`: the simulator's stencils
+in FP64 and FP32 plus the coarsening knob, error as the shadow step):**
+FP32 error after 10 steps 5e-8 (heat and Navier, n = 128–512), coarsening
+1.9e-5–3.4e-3. With `-O2` (the simulator's flags) FP32 gains only 0.8–1.27×:
+gcc keeps the loops scalar or versioned for aliasing. With `-O3 -march=native`
+and `restrict` pointers: FP64 Navier itself 7.9 → 4.2 ns/cell (1.9×), FP32
+1.9–2.4× faster than FP64 for both workloads (saves 34–58 % of the block
+step; coarsening saves ~78 % at 300–60 000× the error). Check 1 passes in WSL;
+to be confirmed on the i9-12900 nodes.
+**Consequence for phase 1:** compile the simulator with `-O3 -march=native`
+and `restrict` kernels for every balancer (a fair, faster baseline), and give
+FP32 blocks FP32 storage during compute (FP64 storage with FP32 arithmetic
+would keep the memory traffic).
+**Phase 0, check 2 (cluster, `phase0_check.sh`):** the benchmark on every core
+at 8 and 16 copies per node (each copy reports P/E core type from
+`/sys/devices/cpu_core|cpu_atom/cpus`), and the simulator without balancing on
+a fixed domain at 8 and 16 ranks per node. Go if E/P speed ratio ≤ 0.8.
+**Cluster results (2026-11-02, `phase0_results_20261102_092800`, fast network,
+3 trials, all 3 nodes; n = 128 only, see the bug below):**
+* Check 1, i9-12900: FP32 1.81–1.83× faster than FP64 for heat, 1.87–1.89×
+  for Navier (median over all copies; saves 45–47 % of the block step;
+  coarsening saves 73–74 %). On E-cores FP32 helps more: 1.9× heat, 2.45×
+  Navier. Error after 10 steps: FP32 5.1e-8 / 5.8e-8, coarsening 3.1e-4 /
+  3.4e-3 (6 000–57 000× larger). **Go: precision knob.**
+* Check 2a: FP64 ns per cell, P-core 0.39 heat / 2.0 Navier, E-core 1.09 /
+  7.4 (16 per node; P speed unchanged from 8 per node). E/P speed ratio
+  **0.35 heat, 0.27 Navier**: an E-core is 2.8–3.7× slower; even in FP32 an
+  E-core (3.2 ns Navier) is slower than a P-core in FP64. **Go: core-type-aware
+  placement.**
+* Check 2b: simulator baseline, 12×12 blocks, 60 steps: 16 per node is slower
+  than 8 per node (heat 0.92×, Navier 0.78×): with equal blocks per rank every
+  step waits for the E-cores. Runs are short (0.1–0.7 s, CPU utilisation
+  11–36 %), so this shows the bottleneck, not the attainable gain. Upper bound
+  for compute with speed-proportional work: 1 + E/P = 1.27–1.35× of 8 per node.
+* Both workers report hostname `ritadmin`; the per-host breakdown can tell
+  master from workers only.
+**Bugs found and fixed:** `phase0_check.sh` truncated `bench.csv` before
+reading its header back (empty header line; `phase0_summary.py` now fills the
+known header in for such archives); `bench_precision` ran only the first size
+on hybrid CPUs because `core_type()` uses `strtok` inside the size loop (core
+type now read once before the loop).
+
 ### D-058 · 2026-10-29 · 🟡 SL-HLB-RL = strategy selection across repeated runs
 **Author's request:** option (b) of D-057 — learned selection of which strategy
 to follow, with the analytic engine as one arm — plus the move-time fix.
