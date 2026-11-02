@@ -36,6 +36,9 @@ void heat_update(const Domain *d, Block *b, double dt, SolverStats *st);
 void ns_velocity_update(const Domain *d, Block *b, double dt, SolverStats *st);
 void ns_pressure_update(const Domain *d, Block *b, double dt, SolverStats *st);
 
+/* A block with f32 != NULL (FP32 approximation, D-060) computes in single
+   precision on f32; the halo exchange keeps working on f (see solvers.c). */
+
 /* Split updates for communication/computation overlap (D-050): call with
    PART_INTERIOR while the halo exchange is in flight (no ghost reads), then
    PART_RING after it completes (writes the result back); PART_ALL = both.
@@ -69,7 +72,8 @@ enum { SHADOW_INJECT = 0, SHADOW_LINEAR = 1, SHADOW_FINE0 = 2 };
 /* Shadow (full-resolution) step for approximate blocks: build a 2x-finer copy
    of b including ghosts; after both have stepped, block_shadow_error returns
    ||R(fine) - coarse|| / ||R(fine)|| over the interior (1-cell rim excluded),
-   using the first nfc fields. */
+   using the first nfc fields. FP32 blocks (D-060): the shadow is an FP64 copy
+   at the block's own resolution and the error is ||R64 - R32|| / ||R64||. */
 int    block_make_shadow(Block *b, int mode);   /* SHADOW_* below */
 /* Error floor (D-038): the reference norm is at least ERR_FLOOR_FRAC x the
    problem's characteristic scale per cell (Navier: lid speed 1; heat: global

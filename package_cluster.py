@@ -49,6 +49,7 @@ INCLUDE_FILES = [
     "run_cluster_suite.sh",
     "network_regime.sh",
     "phase0_check.sh",
+    "phase1_check.sh",
     "watch_cluster.sh",
     "package_cluster.py",
     "onnxruntime-linux-x64-1.18.0.tgz",

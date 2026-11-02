@@ -60,8 +60,9 @@ int block_alloc(Block *b, int n, int nf) {
 }
 
 void block_free(Block *b) {
-    free(b->f); free(b->shadow); free(b->fine0);
+    free(b->f); free(b->shadow); free(b->fine0); free(b->f32);
     b->f = b->shadow = b->fine0 = NULL;
+    b->f32 = NULL;
     b->active = 0;
 }
 
@@ -156,10 +157,40 @@ int block_resize(Block *b, int new_n) {
 }
 
 int block_apply_resolution(const Domain *d, Block *b) {
+    int fp32 = b->approx && b->approx_kind == APPROX_FP32;
     int target = block_req_n(d, b);
-    if (b->approx) target /= 2;
+    if (b->approx && !fp32) target /= 2;
     if (target < 4) target = 4;
-    return block_resize(b, target);
+    if (!fp32 || target != b->n) block_set_fp32(b, 0);
+    int rc = block_resize(b, target);
+    if (rc == 0 && fp32) rc = block_set_fp32(b, 1);
+    return rc;
+}
+
+static void copy_interior(Block *b, int to64) {
+    int n = b->n;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+    for (int k = 0; k < b->nf; k++)
+        for (int j = 1; j <= n; j++) {
+            size_t o = k * fs + (size_t)j * FSTRIDE(n) + 1;
+            if (to64) for (int i = 0; i < n; i++) b->f[o + i] = b->f32[o + i];
+            else      for (int i = 0; i < n; i++) b->f32[o + i] = (float)b->f[o + i];
+        }
+}
+void block_sync64(Block *b) { if (b->f32) copy_interior(b, 1); }
+void block_sync32(Block *b) { if (b->f32) copy_interior(b, 0); }
+
+int block_set_fp32(Block *b, int on) {
+    if (!on) {
+        if (b->f32) { copy_interior(b, 1); free(b->f32); b->f32 = NULL; }
+        return 0;
+    }
+    if (b->f32) return 0;
+    size_t cnt = (size_t)b->nf * FSTRIDE(b->n) * FSTRIDE(b->n);
+    b->f32 = malloc(cnt * sizeof(float));
+    if (!b->f32) return -1;
+    for (size_t q = 0; q < cnt; q++) b->f32[q] = (float)b->f[q];
+    return 0;
 }
 
 double block_payload_bytes(const Block *b) {

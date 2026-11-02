@@ -16,8 +16,8 @@ ONNX_PATH ?= $(CURDIR)/onnxruntime-linux-x64-1.18.0
 
 CC       = mpicc
 CXX      = g++
-CFLAGS   = -O2 -Wall -Wextra -std=c11 -DENABLE_ZOLTAN -I/usr/include/trilinos
-CXXFLAGS = -O2 -Wall -Wextra -std=c++17 "-I$(ONNX_PATH)/include"
+CFLAGS   = -O3 -march=native -fopenmp-simd -Wall -Wextra -std=c11 -DENABLE_ZOLTAN -I/usr/include/trilinos
+CXXFLAGS = -O3 -march=native -Wall -Wextra -std=c++17 "-I$(ONNX_PATH)/include"
 # rpath: the binary finds libonnxruntime.so on every node (same path everywhere)
 # without depending on LD_LIBRARY_PATH reaching remote ranks.
 LDFLAGS  = -lm -ltrilinos_zoltan -lstdc++ "-L$(ONNX_PATH)/lib" -lonnxruntime "-Wl,-rpath,$(ONNX_PATH)/lib"

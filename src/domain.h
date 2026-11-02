@@ -19,12 +19,15 @@
 #define MAX_FIELDS       3
 
 enum Workload { WORKLOAD_HEAT, WORKLOAD_NAVIER };
+/* Approximation kinds (D-060): one level coarser, or the same cells in FP32. */
+enum ApproxKind { APPROX_COARSE = 0, APPROX_FP32 = 1 };
 
 typedef struct {
     int    active;
     int    id, bx, by;        /* global block id = by*M + bx            */
     int    level;             /* requested refinement level (0..LMAX)   */
-    int    approx;            /* 1: computed one level coarser          */
+    int    approx;            /* 1: approximated, see approx_kind       */
+    int    approx_kind;       /* APPROX_COARSE or APPROX_FP32 (D-060)   */
     int    n;                 /* current cells per side                 */
     int    nf;                /* fields: heat 1 (T), navier 3 (u,v,p)   */
     int    locked_until;      /* no re-migration before this step       */
@@ -39,6 +42,7 @@ typedef struct {
     int    approx_ban_until;  /* error limit hit: no approx before this */
     double *fine0;            /* fine data saved when approximated (D-038) */
     int    fine0_n;
+    float  *f32;              /* FP32 working copy (approx_kind FP32)   */
 } Block;
 
 typedef struct {
@@ -74,8 +78,16 @@ int  block_resize(Block *b, int new_n);
    dst (stride n*r+2). linear = 0: piecewise constant; 1: conservative linear
    with minmod slopes (children average exactly to the parent). */
 void prolong_field(const double *src, int n, double *dst, int r, int linear);
-/* Apply the requested level and approx flag to the block's data. */
+/* Apply the requested level and approx flag to the block's data: coarse
+   approximation halves n; FP32 approximation keeps n and creates f32, any
+   other state writes f32 back into f and frees it. */
 int  block_apply_resolution(const Domain *d, Block *b);
+/* FP32 working copy (D-060): on = 1 creates f32 from f, on = 0 copies its
+   interior back into f and frees it. block_sync64 copies the interior of f32
+   into f (call before reading f's interior); block_sync32 the reverse. */
+int  block_set_fp32(Block *b, int on);
+void block_sync64(Block *b);
+void block_sync32(Block *b);
 int  block_hilbert_key(const Domain *d, const Block *b);
 /* Replicate owner and resolution of every block (one MPI_Allreduce). If
    flag is not NULL, *flag is max-reduced in the same call (D-050). */

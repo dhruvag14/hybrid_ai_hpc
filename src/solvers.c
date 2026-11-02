@@ -19,40 +19,130 @@ double solver_dt(const Domain *d, int n_max) {
     return 0.4 * (dt_ac < dt_visc ? dt_ac : dt_visc);
 }
 
-/* ------------------------------------------------------------------ heat */
+/* ------------------------------------------------------------------ kernels */
 /* Cell loops for the split update (D-050). PART_INTERIOR: cells 2..n-1 (no
    ghost reads), PART_RING: the outer ring, PART_ALL: every cell. Each cell
    writes only its own entry of the scratch buffer from old values, so
-   interior + ring gives exactly the same result as one full sweep. */
+   interior + ring gives exactly the same result as one full sweep. The inner
+   loops are vectorised (restrict pointers, omp simd; D-060). */
+#define CELL_RING(n, CELL)                                                         \
+    do {                                                                           \
+        for (int i_ = 1; i_ <= (n); i_++) { CELL(i_, 1); CELL(i_, (n)); }          \
+        for (int j_ = 2; j_ <= (n) - 1; j_++) { CELL(1, j_); CELL((n), j_); }      \
+    } while (0)
 #define CELL_LOOP(n, part, CELL)                                                   \
     do {                                                                           \
-        if ((part) == PART_RING) {                                                 \
-            for (int i_ = 1; i_ <= (n); i_++) { CELL(i_, 1); CELL(i_, (n)); }      \
-            for (int j_ = 2; j_ <= (n) - 1; j_++) { CELL(1, j_); CELL((n), j_); }  \
-        } else {                                                                   \
-            int lo_ = ((part) == PART_INTERIOR) ? 2 : 1;                           \
-            int hi_ = ((part) == PART_INTERIOR) ? (n) - 1 : (n);                   \
-            for (int j_ = lo_; j_ <= hi_; j_++)                                    \
-                for (int i_ = lo_; i_ <= hi_; i_++) CELL(i_, j_);                  \
+        if ((part) == PART_RING) { CELL_RING(n, CELL); break; }                    \
+        int lo_ = ((part) == PART_INTERIOR) ? 2 : 1;                               \
+        int hi_ = ((part) == PART_INTERIOR) ? (n) - 1 : (n);                       \
+        for (int j_ = lo_; j_ <= hi_; j_++) {                                      \
+            _Pragma("omp simd")                                                    \
+            for (int i_ = lo_; i_ <= hi_; i_++) CELL(i_, j_);                      \
         }                                                                          \
     } while (0)
+#define CELL_LOOP_RES(n, part, CELL)                     /* with res += reduction */ \
+    do {                                                                           \
+        if ((part) == PART_RING) { CELL_RING(n, CELL); break; }                    \
+        int lo_ = ((part) == PART_INTERIOR) ? 2 : 1;                               \
+        int hi_ = ((part) == PART_INTERIOR) ? (n) - 1 : (n);                       \
+        for (int j_ = lo_; j_ <= hi_; j_++) {                                      \
+            _Pragma("omp simd reduction(+:res)")                                   \
+            for (int i_ = lo_; i_ <= hi_; i_++) CELL(i_, j_);                      \
+        }                                                                          \
+    } while (0)
+
+#define OUT(j) ((size_t)((j) - 1) * n)
+#define HEAT_CELL(i, j) do {                                                                          \
+        real c = AT(T, n, i, j);                                                                         \
+        real lap = AT(T, n, i - 1, j) + AT(T, n, i + 1, j) + AT(T, n, i, j - 1) + AT(T, n, i, j + 1) - (real)4 * c; \
+        out[OUT(j) + ((i) - 1)] = c + r * lap;                                                        \
+    } while (0)
+#define NSV_CELL(i, j) do {                                                                           \
+        real uc = AT(u, n, i, j), vc = AT(v, n, i, j);                                                   \
+        real ux = (AT(u, n, i + 1, j) - AT(u, n, i - 1, j)) * i2dx;                                      \
+        real uy = (AT(u, n, i, j + 1) - AT(u, n, i, j - 1)) * i2dx;                                      \
+        real vx = (AT(v, n, i + 1, j) - AT(v, n, i - 1, j)) * i2dx;                                      \
+        real vy = (AT(v, n, i, j + 1) - AT(v, n, i, j - 1)) * i2dx;                                      \
+        real px = (AT(p, n, i + 1, j) - AT(p, n, i - 1, j)) * i2dx;                                      \
+        real py = (AT(p, n, i, j + 1) - AT(p, n, i, j - 1)) * i2dx;                                      \
+        real lu = (AT(u, n, i - 1, j) + AT(u, n, i + 1, j) + AT(u, n, i, j - 1) + AT(u, n, i, j + 1) - (real)4 * uc) * idx2; \
+        real lv = (AT(v, n, i - 1, j) + AT(v, n, i + 1, j) + AT(v, n, i, j - 1) + AT(v, n, i, j + 1) - (real)4 * vc) * idx2; \
+        real du = dt * (-(uc * ux + vc * uy) - px + (real)NS_NU * lu);                                      \
+        real dv = dt * (-(uc * vx + vc * vy) - py + (real)NS_NU * lv);                                      \
+        nu_[OUT(j) + ((i) - 1)] = uc + du;                                                            \
+        nv_[OUT(j) + ((i) - 1)] = vc + dv;                                                            \
+        res += (du < 0 ? -du : du) + (dv < 0 ? -dv : dv);                                                                  \
+    } while (0)
+#define NSP_CELL(i, j) do {                                                                           \
+        real div = (AT(u, n, i + 1, j) - AT(u, n, i - 1, j)) * i2dx                                      \
+              + (AT(v, n, i, j + 1) - AT(v, n, i, j - 1)) * i2dx;                                     \
+        real pc = AT(p, n, i, j);                                                                        \
+        real lp = (AT(p, n, i - 1, j) + AT(p, n, i + 1, j) + AT(p, n, i, j - 1) + AT(p, n, i, j + 1) - (real)4 * pc) * idx2; \
+        out[OUT(j) + ((i) - 1)] = pc + dt * (-(real)(NS_C * NS_C) * div + eps * lp);                     \
+    } while (0)
+
+/* One copy of each kernel per precision: _d (FP64 storage) and _f (FP32
+   storage, D-060). Fields are read from the block, results go to the scratch
+   buffer (n x n per field, no ghosts). */
+#define DEFINE_KERNELS(R, SFX)                                                                   \
+static void heat_##SFX(const R *restrict T, R *restrict out, int n, R r, int part) {                 \
+    typedef R real; CELL_LOOP(n, part, HEAT_CELL);                                                                    \
+}                                                                                                     \
+static double nsv_##SFX(const R *restrict u, const R *restrict v, const R *restrict p,               \
+                        R *restrict nu_, R *restrict nv_, int n, R dt, R i2dx, R idx2, int part) {    \
+    typedef R real; real res = 0;                                                                                        \
+    CELL_LOOP_RES(n, part, NSV_CELL);                                                                 \
+    return (double)res;                                                                               \
+}                                                                                                     \
+static void nsp_##SFX(const R *restrict u, const R *restrict v, const R *restrict p,                 \
+                      R *restrict out, int n, R dt, R i2dx, R idx2, R eps, int part) {                \
+    typedef R real; CELL_LOOP(n, part, NSP_CELL);                                                                     \
+}                                                                                                     \
+static void put_##SFX(R *restrict F, const R *restrict out, int n) {   /* scratch -> interior */     \
+    for (int j = 1; j <= n; j++) memcpy(&AT(F, n, 1, j), out + OUT(j), (size_t)n * sizeof(R));        \
+}
+DEFINE_KERNELS(double, d)
+DEFINE_KERNELS(float, f)
+
+/* FP32 blocks (D-060): the block computes on b->f32; b->f keeps the FP64
+   copy the halo exchange reads (faces) and writes (ghosts). Before a pass
+   that reads ghosts they are copied into f32; after the write-back the
+   block's outer ring of the written fields goes back into f. */
+static void ghosts_to32(Block *b) {
+    int n = b->n;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+    for (int k = 0; k < b->nf; k++) {
+        const double *F = b->f + k * fs;
+        float *G = b->f32 + k * fs;
+        for (int i = 0; i <= n + 1; i++) { AT(G, n, i, 0) = (float)AT(F, n, i, 0); AT(G, n, i, n + 1) = (float)AT(F, n, i, n + 1); }
+        for (int j = 1; j <= n; j++) { AT(G, n, 0, j) = (float)AT(F, n, 0, j); AT(G, n, n + 1, j) = (float)AT(F, n, n + 1, j); }
+    }
+}
+static void ring_to64(Block *b, int k) {
+    int n = b->n;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+    double *F = b->f + k * fs;
+    const float *G = b->f32 + k * fs;
+    for (int i = 1; i <= n; i++) { AT(F, n, i, 1) = AT(G, n, i, 1); AT(F, n, i, n) = AT(G, n, i, n); }
+    for (int j = 2; j <= n - 1; j++) { AT(F, n, 1, j) = AT(G, n, 1, j); AT(F, n, n, j) = AT(G, n, n, j); }
+}
 
 size_t solver_scratch(const Block *b) { return (size_t)2 * b->n * b->n; }
 
 void heat_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part) {
     int n = b->n;
     double dx = cell_dx(d, n), r = HEAT_KAPPA * dt / (dx * dx);
-    double *T = b->f;
-#define HEAT_CELL(i, j) do {                                                                          \
-        double c = AT(T, n, i, j);                                                                    \
-        double lap = AT(T, n, i - 1, j) + AT(T, n, i + 1, j) + AT(T, n, i, j - 1) + AT(T, n, i, j + 1) - 4.0 * c; \
-        out[(size_t)((j) - 1) * n + ((i) - 1)] = c + r * lap;                                         \
-    } while (0)
-    CELL_LOOP(n, part, HEAT_CELL);
-#undef HEAT_CELL
-    if (part == PART_INTERIOR) return;
-    for (int j = 1; j <= n; j++)
-        memcpy(&AT(T, n, 1, j), out + (size_t)(j - 1) * n, (size_t)n * sizeof(double));
+    if (b->f32) {
+        if (part != PART_INTERIOR) ghosts_to32(b);
+        heat_f(b->f32, (float *)out, n, (float)r, part);
+        if (part == PART_INTERIOR) return;
+        put_f(b->f32, (float *)out, n);
+        ring_to64(b, 0);
+    } else {
+        heat_d(b->f, out, n, r, part);
+        if (part == PART_INTERIOR) return;
+        put_d(b->f, out, n);
+    }
     if (st) st->cells += (double)n * n;
 }
 
@@ -64,35 +154,21 @@ void heat_update(const Domain *d, Block *b, double dt, SolverStats *st) {
 
 void ns_velocity_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part) {
     int n = b->n;
-    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
-    double *u = b->f, *v = b->f + fs, *p = b->f + 2 * fs;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n), nn = (size_t)n * n;
     double dx = cell_dx(d, n), i2dx = 0.5 / dx, idx2 = 1.0 / (dx * dx);
-    double *nu_ = out, *nv_ = out + (size_t)n * n;
-    double res = 0.0;
-#define NSV_CELL(i, j) do {                                                                           \
-        double uc = AT(u, n, i, j), vc = AT(v, n, i, j);                                              \
-        double ux = (AT(u, n, i + 1, j) - AT(u, n, i - 1, j)) * i2dx;                                 \
-        double uy = (AT(u, n, i, j + 1) - AT(u, n, i, j - 1)) * i2dx;                                 \
-        double vx = (AT(v, n, i + 1, j) - AT(v, n, i - 1, j)) * i2dx;                                 \
-        double vy = (AT(v, n, i, j + 1) - AT(v, n, i, j - 1)) * i2dx;                                 \
-        double px = (AT(p, n, i + 1, j) - AT(p, n, i - 1, j)) * i2dx;                                 \
-        double py = (AT(p, n, i, j + 1) - AT(p, n, i, j - 1)) * i2dx;                                 \
-        double lu = (AT(u, n, i - 1, j) + AT(u, n, i + 1, j) + AT(u, n, i, j - 1) + AT(u, n, i, j + 1) - 4.0 * uc) * idx2; \
-        double lv = (AT(v, n, i - 1, j) + AT(v, n, i + 1, j) + AT(v, n, i, j - 1) + AT(v, n, i, j + 1) - 4.0 * vc) * idx2; \
-        double du = dt * (-(uc * ux + vc * uy) - px + NS_NU * lu);                                    \
-        double dv = dt * (-(uc * vx + vc * vy) - py + NS_NU * lv);                                    \
-        nu_[(size_t)((j) - 1) * n + ((i) - 1)] = uc + du;                                             \
-        nv_[(size_t)((j) - 1) * n + ((i) - 1)] = vc + dv;                                             \
-        res += fabs(du) + fabs(dv);                                                                   \
-    } while (0)
-    CELL_LOOP(n, part, NSV_CELL);
-#undef NSV_CELL
+    double res;
+    if (b->f32) {
+        float *u = b->f32, *v = b->f32 + fs, *p = b->f32 + 2 * fs, *o = (float *)out;
+        if (part != PART_INTERIOR) ghosts_to32(b);
+        res = nsv_f(u, v, p, o, o + nn, n, (float)dt, (float)i2dx, (float)idx2, part);
+        if (part != PART_INTERIOR) { put_f(u, o, n); put_f(v, o + nn, n); ring_to64(b, 0); ring_to64(b, 1); }
+    } else {
+        double *u = b->f, *v = b->f + fs, *p = b->f + 2 * fs;
+        res = nsv_d(u, v, p, out, out + nn, n, dt, i2dx, idx2, part);
+        if (part != PART_INTERIOR) { put_d(u, out, n); put_d(v, out + nn, n); }
+    }
     if (st) st->residual_sum += res;
     if (part == PART_INTERIOR) return;
-    for (int j = 1; j <= n; j++) {
-        memcpy(&AT(u, n, 1, j), nu_ + (size_t)(j - 1) * n, (size_t)n * sizeof(double));
-        memcpy(&AT(v, n, 1, j), nv_ + (size_t)(j - 1) * n, (size_t)n * sizeof(double));
-    }
     if (st) st->cells += (double)n * n;
 }
 
@@ -106,22 +182,18 @@ void ns_pressure_update_part(const Domain *d, Block *b, double dt, SolverStats *
     (void)st;
     int n = b->n;
     size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
-    double *u = b->f, *v = b->f + fs, *p = b->f + 2 * fs;
     double dx = cell_dx(d, n), i2dx = 0.5 / dx, idx2 = 1.0 / (dx * dx);
     double eps = NS_EPS_FACTOR * NS_C * dx;
-    double *np_ = out;
-#define NSP_CELL(i, j) do {                                                                           \
-        double div = (AT(u, n, i + 1, j) - AT(u, n, i - 1, j)) * i2dx                                 \
-                   + (AT(v, n, i, j + 1) - AT(v, n, i, j - 1)) * i2dx;                                \
-        double pc = AT(p, n, i, j);                                                                   \
-        double lp = (AT(p, n, i - 1, j) + AT(p, n, i + 1, j) + AT(p, n, i, j - 1) + AT(p, n, i, j + 1) - 4.0 * pc) * idx2; \
-        np_[(size_t)((j) - 1) * n + ((i) - 1)] = pc + dt * (-NS_C * NS_C * div + eps * lp);           \
-    } while (0)
-    CELL_LOOP(n, part, NSP_CELL);
-#undef NSP_CELL
-    if (part == PART_INTERIOR) return;
-    for (int j = 1; j <= n; j++)
-        memcpy(&AT(p, n, 1, j), np_ + (size_t)(j - 1) * n, (size_t)n * sizeof(double));
+    if (b->f32) {
+        float *u = b->f32, *v = b->f32 + fs, *p = b->f32 + 2 * fs;
+        if (part != PART_INTERIOR) ghosts_to32(b);
+        nsp_f(u, v, p, (float *)out, n, (float)dt, (float)i2dx, (float)idx2, (float)eps, part);
+        if (part != PART_INTERIOR) { put_f(p, (float *)out, n); ring_to64(b, 2); }
+    } else {
+        double *u = b->f, *v = b->f + fs, *p = b->f + 2 * fs;
+        nsp_d(u, v, p, out, n, dt, i2dx, idx2, eps, part);
+        if (part != PART_INTERIOR) put_d(p, out, n);
+    }
 }
 
 void ns_pressure_update(const Domain *d, Block *b, double dt, SolverStats *st) {
@@ -178,16 +250,23 @@ double solver_refine_threshold(const Domain *d) {
     return (d->workload == WORKLOAD_HEAT) ? 2.0 : 0.05;
 }
 
+/* Max undivided difference of field data F (any precision, stride n+2). */
+#define INDICATOR(F)                                                                     \
+    for (int k = 0; k < nk; k++)                                                         \
+        for (int j = 1; j <= n; j++)                                                     \
+            for (int i = 1; i <= n; i++) {                                               \
+                size_t q = k * fs + (size_t)j * FSTRIDE(n) + i;                          \
+                double c = F[q];                                                         \
+                if (i < n) { double g = fabs(F[q + 1] - c); if (g > mx) mx = g; }        \
+                if (j < n) { double g = fabs(F[q + FSTRIDE(n)] - c); if (g > mx) mx = g; } \
+            }
+
 double solver_indicator(const Domain *d, const Block *b) {
     int n = b->n, nk = (d->workload == WORKLOAD_HEAT) ? 1 : 2;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
     double mx = 0.0;
-    for (int k = 0; k < nk; k++)
-        for (int j = 1; j <= n; j++)
-            for (int i = 1; i <= n; i++) {
-                double c = FAT(b, k, i, j);
-                if (i < n) { double g = fabs(FAT(b, k, i + 1, j) - c); if (g > mx) mx = g; }
-                if (j < n) { double g = fabs(FAT(b, k, i, j + 1) - c); if (g > mx) mx = g; }
-            }
+    if (b->f32) { INDICATOR(b->f32) }          /* FP32 block (D-060): its current data */
+    else        { INDICATOR(b->f) }
     return mx;
 }
 
@@ -212,6 +291,19 @@ void ns_divergence(const Domain *d, const Block *b, double *sum_abs, double *cel
 
 /* ---------------------------------------------------------- shadow error */
 int block_make_shadow(Block *b, int mode) {
+    if (b->f32) {             /* FP32 block (D-060): FP64 reference from the same state */
+        int n = b->n;
+        size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n), cnt = (size_t)b->nf * fs;
+        free(b->shadow);
+        b->shadow = malloc(cnt * sizeof(double));
+        if (!b->shadow) return -1;
+        b->shadow_n = n;
+        memcpy(b->shadow, b->f, cnt * sizeof(double));                /* current ghosts */
+        for (int k = 0; k < b->nf; k++)
+            for (int j = 1; j <= n; j++)
+                for (int i = 1; i <= n; i++) b->shadow[k * fs + (size_t)j * FSTRIDE(n) + i] = b->f32[k * fs + (size_t)j * FSTRIDE(n) + i];
+        return 0;
+    }
     int nc = b->n, nf = 2 * nc;
     size_t fsc = (size_t)FSTRIDE(nc) * FSTRIDE(nc), fsf = (size_t)FSTRIDE(nf) * FSTRIDE(nf);
     if (mode == SHADOW_FINE0 && !(b->fine0 && b->fine0_n == nf)) mode = SHADOW_LINEAR;
@@ -248,16 +340,18 @@ void solver_set_error_scale(double scale) { g_err_scale = scale > 0.0 ? scale : 
 
 double block_shadow_error(Block *b, int nfc) {
     if (!b->shadow) return -1.0;
-    int nc = b->n, nf = b->shadow_n;
+    int nc = b->n, nf = b->shadow_n, same = (nf == nc);    /* same: FP32 block (D-060) */
     size_t fsc = (size_t)FSTRIDE(nc) * FSTRIDE(nc), fsf = (size_t)FSTRIDE(nf) * FSTRIDE(nf);
     double num = 0.0, den = 0.0;
     for (int k = 0; k < nfc; k++)
         for (int J = 2; J <= nc - 1; J++)
             for (int I = 2; I <= nc - 1; I++) {
                 const double *F = b->shadow + k * fsf;
-                double r = 0.25 * (F[(size_t)(2 * J - 1) * FSTRIDE(nf) + 2 * I - 1] + F[(size_t)(2 * J - 1) * FSTRIDE(nf) + 2 * I]
+                double r = same ? F[(size_t)J * FSTRIDE(nf) + I]
+                         : 0.25 * (F[(size_t)(2 * J - 1) * FSTRIDE(nf) + 2 * I - 1] + F[(size_t)(2 * J - 1) * FSTRIDE(nf) + 2 * I]
                                  + F[(size_t)(2 * J) * FSTRIDE(nf) + 2 * I - 1] + F[(size_t)(2 * J) * FSTRIDE(nf) + 2 * I]);
-                double c = b->f[k * fsc + (size_t)J * FSTRIDE(nc) + I];
+                size_t q = k * fsc + (size_t)J * FSTRIDE(nc) + I;
+                double c = b->f32 ? (double)b->f32[q] : b->f[q];
                 num += (r - c) * (r - c);
                 den += r * r;
             }
