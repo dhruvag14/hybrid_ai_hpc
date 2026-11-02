@@ -1,6 +1,6 @@
 # SL-HLB Framework — Makefile (bare-metal cluster build)
 # Usage:
-#   make                  — build the simulator (scripts/slhlb_sim)
+#   make                  — build the simulator (scripts/slhlb_sim) and scripts/bench_precision
 #   make run-4            — local smoke run, proposed, heat, 4 ranks
 #   make navier-4         — local smoke run, proposed, navier, 4 ranks
 #   make validate-ghia    — Navier–Stokes vs Ghia et al. (1982), Re=100, 4 ranks
@@ -26,12 +26,18 @@ CSRC     = src/slhlb_sim.c src/domain.c src/solvers.c src/energy.c \
 HDRS     = $(wildcard src/*.h)
 AI_OBJ   = build/ai_engine.o
 BIN      = scripts/slhlb_sim
+BENCH    = scripts/bench_precision
 STEPS    = 40
 
 .PHONY: all run-4 navier-4 baseline-4 hybrid-ai-4 validate-ghia validate-heat
 .PHONY: zoltan-test zoltan-real-test clean clean-results
 
-all: $(BIN)
+all: $(BIN) $(BENCH)
+
+# Phase 0 precision / core-type benchmark (D-059): plain C, no MPI; -O3
+# -march=native because FP32 only pays off with vectorised loops.
+$(BENCH): scripts/bench_precision.c
+	gcc -O3 -march=native -Wall -Wextra -std=c11 $< -o $@ -lm
 
 $(AI_OBJ): src/ai_engine.cpp src/ai_engine.h
 	@mkdir -p build
@@ -69,7 +75,7 @@ zoltan-real-test:
 
 clean:
 	rm -rf build
-	rm -f $(BIN) scripts/test_zoltan_wrapper scripts/test_zoltan_real
+	rm -f $(BIN) $(BENCH) scripts/test_zoltan_wrapper scripts/test_zoltan_real
 
 clean-results:
 	rm -f results/*.csv results/*.json
