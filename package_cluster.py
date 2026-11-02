@@ -51,6 +51,8 @@ INCLUDE_FILES = [
     "phase0_check.sh",
     "phase1_check.sh",
     "engine_check.sh",
+    "contention_check.sh",
+    "phase2_check.sh",
     "watch_cluster.sh",
     "package_cluster.py",
     "onnxruntime-linux-x64-1.18.0.tgz",

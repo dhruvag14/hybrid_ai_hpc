@@ -93,8 +93,27 @@ static double g_budget_now = 0.0;
 static int g_ablation = ABL_NONE;
 /* Kind of approximation the approximation action applies (D-060). */
 static int g_approx_kind = APPROX_COARSE;
-static const char *approx_kind_names[] = {"coarse", "fp32"};
+static const char *approx_kind_names[] = {"coarse", "fp32", "auto"};
+#define APPROX_AUTO 2              /* --approx-kind auto: ratio-greedy over both kinds (D-062) */
 static double approx_ratio(int kind) { return kind == APPROX_FP32 ? FP32_COST_RATIO : APPROX_COST_RATIO; }
+
+/* Expected per-step error of each kind (D-062): mean of every rank's shadow
+   samples of that kind so far (fused allgather, identical on all ranks), or
+   the prior below until a kind has samples. */
+#define ERR_PRIOR_FP32      1e-7
+static double g_err_kind[2] = {0.0, ERR_PRIOR_FP32};
+/* Free blocks on each rank (not approximated, may be): with auto the
+   predicted saving of the hot rank's next approximation is FP32's while it
+   has one, else the FP32 -> coarse upgrade's. */
+static double *g_free_blocks = NULL;
+/* Effective cost ratios including the shadow samples that check the error: a
+   coarse block pays one full-resolution step every SHADOW_INTERVAL steps, an
+   FP32 block one FP64 step every SHADOW_INTERVAL_FP32 steps (D-062). */
+#define EFF_RATIO_COARSE (APPROX_COST_RATIO + 1.0 / SHADOW_INTERVAL)
+#define EFF_RATIO_FP32   (FP32_COST_RATIO + 1.0 / SHADOW_INTERVAL_FP32)
+static double auto_ratio(int hot) {
+    return (g_free_blocks && g_free_blocks[hot] > 0.0) ? EFF_RATIO_FP32 : EFF_RATIO_COARSE / EFF_RATIO_FP32;
+}
 
 /* Strategies the engines choose between every cycle (D-053). */
 enum { STRAT_GREEDY = 0, STRAT_DIFFUSION = 1, STRAT_SINGLE = 2, STRAT_APPROX = 3, STRAT_NONE = 4, N_STRAT = 5 };
@@ -202,6 +221,9 @@ typedef struct {
     double err_over_limit;                   /* error samples above the limit    */
     double approx_block_steps;
     double err_sum, err_max; int err_samples;
+    double err_k_sum[2], err_k_n[2];          /* per kind, whole run (D-062)       */
+    double apx_kind_steps[2];                 /* approximate block-steps per kind  */
+    int    apx_kind_count[3];                 /* approximations: coarse, fp32, fp32->coarse */
     double ns_residual_sum, ns_residual_cells;
     long   act_mig, act_apx, act_none, act_mig_local;
     long   strat[N_STRAT];          /* strategy chosen per decision (D-053)        */
@@ -350,6 +372,47 @@ static int pick_costliest(Block *blocks, int step, int need_not_approx) {
     return best;
 }
 
+/* Ratio-greedy allocation of the error budget (D-062, --approx-kind auto):
+   on the hot rank, among the blocks that may still spend error (not banned,
+   accumulated error below the budget), the item with the largest predicted
+   saving per unit of expected per-step error:
+     FP32 on a full block       saving c (1 - r32)          error e32
+     coarse on a full block     saving c (1 - rc)           error ec
+     upgrade FP32 -> coarse     saving c/r32' (r32 - rc)    error ec - e32
+   (c measured cost, r* effective cost ratios with the shadow samples, r32'
+   the plain FP32 ratio of the measured cost, e* the measured mean errors of
+   each kind). This is the
+   greedy rule of the fractional knapsack: the budget buys the cheapest time
+   first, so FP32 goes on every block before any block is coarsened. Returns
+   the block and sets *kind and *upgrade. */
+static int choose_approx_auto(const Domain *d, Block *blocks, int step, int *kind, int *upgrade) {
+    double e32 = g_err_kind[APPROX_FP32] > 1e-12 ? g_err_kind[APPROX_FP32] : 1e-12;
+    double ec = g_err_kind[APPROX_COARSE] > e32 * 1.01 ? g_err_kind[APPROX_COARSE] : e32 * 1.01;
+    int best = -1;
+    double bq = 0.0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active || b->locked_until > step || b->approx_ban_until > step) continue;
+        if (g_budget_now > 0.0 && b->err_acc >= g_budget_now) continue;
+        double c = b->cost_ema > 0.0 ? b->cost_ema : 1e-9;
+        /* an item fits only if one step of its expected error stays within
+           the block's remaining budget */
+        double room = g_budget_now > 0.0 ? g_budget_now - b->err_acc : 1e30;
+        int coarse_ok = (block_req_n(d, b) / 2) >= 4 && ec <= room;
+        if (e32 > room) continue;
+        if (!b->approx) {
+            double q = c * (1.0 - EFF_RATIO_FP32) / e32;
+            if (q > bq) { bq = q; best = i; *kind = APPROX_FP32; *upgrade = 0; }
+            q = c * (1.0 - EFF_RATIO_COARSE) / ec;
+            if (coarse_ok && q > bq) { bq = q; best = i; *kind = APPROX_COARSE; *upgrade = 0; }
+        } else if (b->approx_kind == APPROX_FP32 && coarse_ok) {
+            double q = c / FP32_COST_RATIO * (EFF_RATIO_FP32 - EFF_RATIO_COARSE) / (ec - e32);
+            if (q > bq) { bq = q; best = i; *kind = APPROX_COARSE; *upgrade = 1; }
+        }
+    }
+    return best;
+}
+
 /* Hilbert outlier: movable block farthest from the rank's mean curve position. */
 static int pick_hilbert_outlier(const Domain *d, Block *blocks, int step) {
     double sum = 0.0; int n = 0;
@@ -391,7 +454,7 @@ typedef struct { double load, nblocks, bytes, max_n, load_var, mig_time, equiv, 
 typedef struct {
     int hot, imbalanced;
     double avg;
-    MigrationPair mv[3][MAX_PLAN];   /* plans for GREEDY, DIFFUSION, SINGLE */
+    MigrationPair mv[3][MAX_PLAN_SL];   /* plans for GREEDY, DIFFUSION, SINGLE */
     int nmv[3];
     double gain[N_STRAT], net[N_STRAT], cost[N_STRAT], noise[N_STRAT];
     int gated[N_STRAT];
@@ -440,7 +503,7 @@ static void value_plan(const RankInfo *info, int size, MigrationPair *mv, int n,
     char *used = legacy ? NULL : calloc((size_t)nbk, 1);
     if (own) memcpy(own, g_bt_dom->owner, (size_t)nbk * sizeof(int));
     for (int k = 0; k < n; k++) {
-        int s = mv[k].src, d = mv[k].dest;
+        int s = mv[k].src, d = mv[k].dest, pre = mv[k].id;   /* pre: block chosen by the planner */
         mv[k].id = -1;
         if (s < 0 || d < 0 || s == d || nb[s] <= 1.0) continue;
         double bytes;
@@ -456,7 +519,8 @@ static void value_plan(const RankInfo *info, int size, MigrationPair *mv, int n,
             double rs = (info[s].tpc > 0.0 && info[d].tpc > 0.0) ? info[d].tpc / info[s].tpc : 1.0;
             int best = -1;
             double bestv = (p[s] > p[d] ? p[s] : p[d]) * (1.0 - 1e-9);
-            for (int id = 0; id < nbk; id++) {
+            if (pre >= 0 && pre < nbk && own[pre] == s && !used[pre] && g_bt_cost[pre] >= 0.0) best = pre;
+            else for (int id = 0; id < nbk; id++) {
                 if (own[id] != s || used[id] || g_bt_cost[id] < 0.0) continue;
                 double c = g_bt_cost[id], ds = 0.0, dd = 0.0;
                 halo_change(own, id, s, d, g_bt_n[id], NULL, &ds, &dd);
@@ -491,6 +555,52 @@ static void value_plan(const RankInfo *info, int size, MigrationPair *mv, int n,
     free(p); free(nb); free(cr);
 }
 
+/* Speed-aware greedy plan (D-061), the GREEDY candidate of the block model:
+   repeatedly take the most loaded rank and the (block, destination) that
+   lowers max(load source, load destination) most -- block cost scaled by the
+   destination's time per cell, off-node halo change, and the transfer time
+   spread over the horizon -- until the most loaded rank cannot improve. With
+   many equally slow ranks (E-cores) one plan relieves all of them; a plan of
+   single hot->cold moves cannot lower the maximum. */
+static int speed_greedy_plan(const RankInfo *info, int size, double scale, MigrationPair *out, int max_out) {
+    int nbk = g_bt_dom->nb, n = 0;
+    double *p = malloc((size_t)size * sizeof(double)), *nb = malloc((size_t)size * sizeof(double));
+    int *own = malloc((size_t)nbk * sizeof(int));
+    char *used = calloc((size_t)nbk, 1);
+    memcpy(own, g_bt_dom->owner, (size_t)nbk * sizeof(int));
+    for (int r = 0; r < size; r++) { p[r] = info[r].load; nb[r] = info[r].nblocks; }
+    while (n < max_out) {
+        int s = 0;
+        for (int r = 1; r < size; r++) if (p[r] > p[s]) s = r;
+        if (nb[s] <= 1.0) break;
+        int bb = -1, bd = -1;
+        double bestv = p[s] * (1.0 - 1e-9);
+        for (int id = 0; id < nbk; id++) {
+            if (own[id] != s || used[id] || g_bt_cost[id] < 0.0) continue;
+            double c = g_bt_cost[id];
+            double bytes = (double)g_bt_dom->nf * g_bt_n[id] * g_bt_n[id] * sizeof(double);
+            for (int d = 0; d < size; d++) {
+                if (d == s || info[d].tpc <= 0.0 || info[s].tpc <= 0.0) continue;
+                double ds = 0.0, dd = 0.0;
+                halo_change(own, id, s, d, g_bt_n[id], NULL, &ds, &dd);
+                double bw = (node_of[s] == node_of[d]) ? g_intra_bw : g_net_bw;
+                double mc = (lat_matrix[s * size + d] * g_net_lat + bytes / bw) * scale / MIGRATION_HORIZON;
+                double ls = p[s] - c + ds + mc, ld = p[d] + c * info[d].tpc / info[s].tpc + dd + mc;
+                double v = ls > ld ? ls : ld;
+                if (v < bestv) { bestv = v; bb = id; bd = d; }
+            }
+        }
+        if (bb < 0) break;                        /* the most loaded rank cannot improve */
+        double c = g_bt_cost[bb];
+        p[s] -= c; p[bd] += c * info[bd].tpc / info[s].tpc;
+        halo_change(own, bb, s, bd, g_bt_n[bb], p, NULL, NULL);
+        own[bb] = bd; used[bb] = 1; nb[s] -= 1.0; nb[bd] += 1.0;
+        out[n].src = s; out[n].dest = bd; out[n].id = bb; n++;
+    }
+    free(p); free(nb); free(own); free(used);
+    return n;
+}
+
 static void evaluate_plans(const RankInfo *info, int size, double alpha, double ci, const CarbonTrace *tr,
                            PlanEval *pe) {
     memset(pe, 0, sizeof(*pe));
@@ -513,7 +623,8 @@ static void evaluate_plans(const RankInfo *info, int size, double alpha, double 
     double *p = malloc((size_t)size * sizeof(double));
     int *nbi = malloc((size_t)size * sizeof(int));
     for (int r = 0; r < size; r++) { p[r] = info[r].load; nbi[r] = (int)info[r].nblocks; }
-    pe->nmv[STRAT_GREEDY] = greedy_plan(p, nbi, size, pe->mv[STRAT_GREEDY], MAX_PLAN);
+    if (g_plan_legacy || !g_bt_cost) pe->nmv[STRAT_GREEDY] = greedy_plan(p, nbi, size, pe->mv[STRAT_GREEDY], MAX_PLAN);
+    else pe->nmv[STRAT_GREEDY] = speed_greedy_plan(info, size, scale, pe->mv[STRAT_GREEDY], MAX_PLAN_SL);
     pe->nmv[STRAT_DIFFUSION] = diffusion_plan(p, nbi, size, pe->mv[STRAT_DIFFUSION], MAX_PLAN);
     free(p); free(nbi);
 
@@ -543,7 +654,8 @@ static void evaluate_plans(const RankInfo *info, int size, double alpha, double 
     double nb = info[hot].nblocks > 0 ? info[hot].nblocks : 1.0;
     double block = info[hot].load / nb, second = 0.0;
     for (int r = 0; r < size; r++) if (r != hot && info[r].load > second) second = info[r].load;
-    double apx_hot = info[hot].load - block * (1.0 - approx_ratio(g_approx_kind));
+    double ratio = (g_approx_kind == APPROX_AUTO) ? auto_ratio(hot) : approx_ratio(g_approx_kind);
+    double apx_hot = info[hot].load - block * (1.0 - ratio);
     double gain_apx = info[hot].load - (apx_hot > second ? apx_hot : second);
     pe->gain[STRAT_APPROX] = gain_apx;
     pe->net[STRAT_APPROX] = MIGRATION_HORIZON * gain_apx;
@@ -628,7 +740,7 @@ static int g_learner = LEARNER_SELECT;     /* D-058: strategy selection by defau
    decision (except hybrid-ai, whose model runs on rank 0), and the "approx
    applied" flag rides on the table sync. 0 = pre-D-050 separate calls. */
 static int g_fused = 1;
-#define EXT 12                         /* doubles per rank in the fused allgather */
+#define EXT 17                         /* doubles per rank in the fused allgather */
 static double *g_scratch[MAX_LOCAL_BLOCKS];
 static size_t g_scratch_len[MAX_LOCAL_BLOCKS];
 
@@ -643,6 +755,18 @@ static double *scratch_for(int i, const Block *b) {
 }
 
 typedef void (*PartUpdate)(const Domain *, Block *, double, SolverStats *, double *, int);
+
+/* Step-phase timers (D-061 diagnosis): wall time of each part of the time
+   loop per rank after warm-up, printed per rank at the end (RANKTAB). */
+enum { TM_SOLVE, TM_AMR, TM_GATHER, TM_CONTROL, TM_DECIDE, TM_EXEC, TM_LOOP, N_TM };
+static const char *tm_names[N_TM] = {"solve", "amr", "gather", "control", "decide", "exec", "loop"};
+static double g_tm[N_TM], g_tm_last = 0.0;
+static int g_tm_cur = TM_LOOP, g_tm_on = 0;
+static void tm_mark(int next) {
+    double now = MPI_Wtime();
+    if (g_tm_on) g_tm[g_tm_cur] += now - g_tm_last;
+    g_tm_last = now; g_tm_cur = next;
+}
 
 /* Test hook (D-061): SLHLB_EMULATE_SLOW=k makes the upper half of each node's
    ranks compute k times slower (busy wait after every kernel pass), standing
@@ -726,7 +850,7 @@ static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
     for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
         Block *b = &blocks[i];
         if (!b->active) continue;
-        if (b->approx) { ps->approx_block_steps += 1.0; ps->apx_band[ps->carbon_band] += 1.0; }
+        if (b->approx) { ps->approx_block_steps += 1.0; ps->apx_band[ps->carbon_band] += 1.0; ps->apx_kind_steps[b->approx_kind] += 1.0; }
         if (b->shadow && g_shadow_debug) {
             int nfc = d->workload == WORKLOAD_HEAT ? 1 : 2;
             double em[3];
@@ -752,6 +876,7 @@ static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
             double e = block_shadow_error(b, d->workload == WORKLOAD_HEAT ? 1 : 2);
             if (e >= 0.0) {
                 ps->err_sum += e; ps->err_samples++; if (e > ps->err_max) ps->err_max = e;
+                ps->err_k_sum[b->approx_kind] += e; ps->err_k_n[b->approx_kind] += 1.0;
                 b->err_measured = 1; b->err_last = e;
                 if (ps->err_limit > 0.0 && e > ps->err_limit) ps->err_over_limit += 1.0;
             }
@@ -1012,7 +1137,10 @@ int main(int argc, char **argv) {
             g_learner = !strcmp(v, "ac") ? LEARNER_AC : (!strcmp(v, "model") ? LEARNER_MODEL : LEARNER_SELECT);
         }
         else if (!strcmp(a, "--plan-model") && more) g_plan_legacy = !strcmp(argv[++i], "legacy");
-        else if (!strcmp(a, "--approx-kind") && more) g_approx_kind = !strcmp(argv[++i], "fp32") ? APPROX_FP32 : APPROX_COARSE;
+        else if (!strcmp(a, "--approx-kind") && more) {
+            const char *v = argv[++i];
+            g_approx_kind = !strcmp(v, "fp32") ? APPROX_FP32 : (!strcmp(v, "auto") ? APPROX_AUTO : APPROX_COARSE);
+        }
         else if (!strcmp(a, "--ref-out") && more) ref_out = argv[++i];
         else if (!strcmp(a, "--ref-in") && more) ref_in = argv[++i];
         else if (!strcmp(a, "--ablation") && more) {
@@ -1128,6 +1256,8 @@ int main(int argc, char **argv) {
     g_bt_cost = malloc((size_t)dom.nb * sizeof(double));
     g_bt_n = malloc((size_t)dom.nb * sizeof(int));
     g_bt_dom = &dom;
+    g_free_blocks = calloc((size_t)size, sizeof(double));
+    g_err_kind[APPROX_COARSE] = 0.5 * err_limit;
     g_face_bytes = 8.0 * substeps * (workload == WORKLOAD_NAVIER ? 5.0 : 1.0);   /* (u,v,p) + (u,v) per substep */
     double *ext = malloc((size_t)size * EXT * sizeof(double));
     long gathered_migrations = 0;
@@ -1146,12 +1276,15 @@ int main(int argc, char **argv) {
         if (!g_fused || step == WARMUP_STEPS) MPI_Barrier(MPI_COMM_WORLD);   /* fused: only to align the timer */
         if (step == WARMUP_STEPS) {
             wall_start = MPI_Wtime();
+            g_tm_on = 1; g_tm_last = wall_start; g_tm_cur = TM_LOOP;
             warmup_migrations = ps.migrations;
             ps.compute_time = ps.comm_time = ps.shadow_time = ps.cell_updates = 0.0;
             ps.halo_bytes = ps.total_bytes = ps.approx_block_steps = 0.0;
             ps.migrations = ps.approximations = 0;
             ps.approx_refused = ps.approx_reverts = ps.budget_restores = 0; ps.err_over_limit = 0.0;
             ps.apx_band[0] = ps.apx_band[1] = ps.apx_band[2] = 0.0;
+            ps.apx_kind_steps[0] = ps.apx_kind_steps[1] = 0.0;
+            ps.apx_kind_count[0] = ps.apx_kind_count[1] = ps.apx_kind_count[2] = 0;
             ps.carbon_held = 0;
             g_gated = 0;
             g_halo_messages = 0;
@@ -1162,6 +1295,7 @@ int main(int argc, char **argv) {
         }
 
         /* --- perturbation event (scenario input, decomposition-independent) */
+        tm_mark(TM_SOLVE);
         if (step > 0 && step % INJECT_INTERVAL == 0) {
             int id = event_block(step / INJECT_INTERVAL, dom.nb);
             int li = local_index_of(blocks, MAX_LOCAL_BLOCKS, id);
@@ -1200,6 +1334,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        tm_mark(TM_AMR);
         /* --- AMR on measured gradients (coarse-approximated blocks keep their
                level; FP32 blocks refine and coarsen as full ones, D-060) */
         double thr = solver_refine_threshold(&dom);
@@ -1254,8 +1389,10 @@ int main(int argc, char **argv) {
         double now = MPI_Wtime(), cycle_t = now - cycle_mark;
         cycle_mark = now;
 
+        tm_mark(TM_GATHER);
         /* --- measured per-rank load */
         RankInfo mine = {0.0, 0.0, 0.0, 0.0, 0.0, ps.mig_step, 0.0, 0.0};  /* moves of the previous step */
+        double free_blocks = 0.0;                                /* not approximated, may be (D-062) */
         double work = 0.0;                                       /* cell updates per step, FP64-equivalent */
         ps.mig_step = 0.0;
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
@@ -1266,12 +1403,15 @@ int main(int argc, char **argv) {
             mine.bytes += block_payload_bytes(&blocks[i]);
             if (blocks[i].n > mine.max_n) mine.max_n = blocks[i].n;
             double fp = (blocks[i].approx && blocks[i].approx_kind == APPROX_FP32) ? FP32_COST_RATIO : 1.0;
+            if (!blocks[i].approx && blocks[i].approx_ban_until <= step && !(g_budget_now > 0.0 && blocks[i].err_acc >= g_budget_now))
+                free_blocks += 1.0;
             work += (double)blocks[i].n * blocks[i].n * fp;
         }
         mine.tpc = work > 0.0 ? mine.load / work : 0.0;   /* measured speed of this rank's core (D-061) */
         if (g_fused) {
             double my[EXT] = {mine.load, mine.nblocks, mine.bytes, mine.max_n,
-                              ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv, mine.tpc};
+                              ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv, mine.tpc,
+                              ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1], free_blocks};
             MPI_Allgather(my, EXT, MPI_DOUBLE, ext, EXT, MPI_DOUBLE, MPI_COMM_WORLD);
             double es = 0.0, en = 0.0;
             gathered_migrations = 0;
@@ -1281,6 +1421,13 @@ int main(int argc, char **argv) {
                 es += ext[r * EXT + 4]; en += ext[r * EXT + 5]; gathered_migrations += (long)ext[r * EXT + 6];
             }
             if (en > 0) ps.err_est = es / en;
+            double ks[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int r = 0; r < size; r++) {
+                for (int q = 0; q < 4; q++) ks[q] += ext[r * EXT + 12 + q];
+                g_free_blocks[r] = ext[r * EXT + 16];
+            }
+            g_err_kind[APPROX_COARSE] = ks[1] > 0 ? ks[0] / ks[1] : 0.5 * ps.err_limit;   /* prior: half the limit */
+            g_err_kind[APPROX_FP32] = ks[3] > 0 ? ks[2] / ks[3] : ERR_PRIOR_FP32;
             cycle_t = ext[7];              /* rank 0's cycle time: identical alpha on every rank */
         } else {
             double el[2] = {ps.err_sum, (double)ps.err_samples}, eg[2] = {0, 0};
@@ -1300,6 +1447,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
                 if (blocks[i].active && blocks[i].approx) { blocks[i].approx = 0; blocks[i].err_measured = 0; block_apply_resolution(&dom, &blocks[i]); }
 
+        tm_mark(TM_CONTROL);
         /* --- feedback loop, real carbon trace, measured energy */
         double ci = carbon_at(&trace, trace_offset + step);
         if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && step > 0) tune_alpha(&ps, cycle_t - ps.t_prev);
@@ -1347,6 +1495,7 @@ int main(int argc, char **argv) {
         }
         int persist_ok = (hysteresis <= 1) || (imb_streak >= hysteresis);
 
+        tm_mark(TM_DECIDE);
         /* --- block table for the plan valuation (D-061): one Allreduce */
         if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_plan_legacy) {
             memset(bt, 0, (size_t)2 * dom.nb * sizeof(double));
@@ -1362,7 +1511,7 @@ int main(int argc, char **argv) {
         }
 
         /* --- decision: list of moves + optional approximation (same order on all ranks) */
-        MigrationPair plan[MAX_PLAN];
+        MigrationPair plan[MAX_PLAN_SL];
         int nplan = 0, approx_src = -1, zoltan_idx = -1, strategy = STRAT_NONE;
         /* SL-HLB-RL strategy selection (D-058): the selected arm decides which
            balancer runs this step; identical on every rank. */
@@ -1409,7 +1558,7 @@ int main(int argc, char **argv) {
                 free(gids); free(dest); free(perm); free(lidx); free(xs); free(ys); free(ws);
             }
         } else if (bal_eff != BALANCER_BASELINE) {
-            int msg[3 + 3 * MAX_PLAN];
+            int msg[3 + 3 * MAX_PLAN_SL];
             int replicate = g_fused && bal_eff != BALANCER_HYBRID_AI;    /* same inputs on every rank */
             if (rank == 0 || replicate) {
                 if (bal_eff == BALANCER_GREEDY || bal_eff == BALANCER_DIFFUSION) {
@@ -1513,7 +1662,7 @@ int main(int argc, char **argv) {
                 msg[0] = nplan; msg[1] = approx_src; msg[2] = strategy;
                 for (int k = 0; k < nplan; k++) { msg[3 + 3 * k] = plan[k].src; msg[4 + 3 * k] = plan[k].dest; msg[5 + 3 * k] = plan[k].id; }
             }
-            if (!replicate) MPI_Bcast(msg, 3 + 3 * MAX_PLAN, MPI_INT, 0, MPI_COMM_WORLD);
+            if (!replicate) MPI_Bcast(msg, 3 + 3 * MAX_PLAN_SL, MPI_INT, 0, MPI_COMM_WORLD);
             nplan = msg[0]; approx_src = msg[1]; strategy = msg[2];
             for (int k = 0; k < nplan; k++) { plan[k].src = msg[3 + 3 * k]; plan[k].dest = msg[4 + 3 * k]; plan[k].id = msg[5 + 3 * k]; }
             if (bal_eff == BALANCER_PROPOSED || bal_eff == BALANCER_HYBRID_AI) ps.strat[strategy]++;
@@ -1522,6 +1671,7 @@ int main(int argc, char **argv) {
         g_ablation = abl_saved;
 
         /* --- execution */
+        tm_mark(TM_EXEC);
         for (int k = 0; k < nplan; k++) {
             int idx = -1;
             if (rank == plan[k].src) {
@@ -1535,19 +1685,24 @@ int main(int argc, char **argv) {
         int applied = 0;
         if (approx_src >= 0) {
             if (rank == approx_src) {
-                int idx = pick_costliest(blocks, step, 1);
-                int coarse = (g_approx_kind == APPROX_COARSE);
+                int kind = g_approx_kind, upgrade = 0, idx;
+                if (g_approx_kind == APPROX_AUTO) idx = choose_approx_auto(&dom, blocks, step, &kind, &upgrade);
+                else idx = pick_costliest(blocks, step, 1);
+                int coarse = (kind == APPROX_COARSE);
                 if (idx >= 0 && (!coarse || (block_req_n(&dom, &blocks[idx]) / 2) >= 4)) {
                     Block *ab = &blocks[idx];
+                    double before = ab->approx ? approx_ratio(ab->approx_kind) : 1.0;   /* cost now / full cost */
                     if (coarse) {
+                        block_sync64(ab);                                  /* upgrade: FP32 data is current */
                         size_t cnt = (size_t)ab->nf * FSTRIDE(ab->n) * FSTRIDE(ab->n);
                         free(ab->fine0);
                         ab->fine0 = malloc(cnt * sizeof(double));       /* exact first-step reference */
                         if (ab->fine0) { memcpy(ab->fine0, ab->f, cnt * sizeof(double)); ab->fine0_n = ab->n; }
                     }
-                    ab->approx = 1; ab->approx_kind = g_approx_kind; ab->err_measured = 0;
+                    ab->approx = 1; ab->approx_kind = kind; ab->err_measured = 0;
                     block_apply_resolution(&dom, ab);
-                    blocks[idx].cost_ema *= approx_ratio(g_approx_kind);     /* until re-measured */
+                    blocks[idx].cost_ema *= approx_ratio(kind) / before;     /* until re-measured */
+                    ps.apx_kind_count[upgrade ? 2 : kind]++;
                     applied = 1;
                 }
             }
@@ -1558,6 +1713,7 @@ int main(int argc, char **argv) {
         if (approx_src >= 0) { if (applied) ps.approximations++; else ps.approx_refused++; }
 
         /* --- telemetry */
+        tm_mark(TM_LOOP);
         long sc[2] = {ps.migrations, ps.approximations}, gsc[2] = {gathered_migrations, 0};
         if (!g_fused) MPI_Reduce(sc, gsc, 2, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);   /* fused: count from this step's allgather */
         if (rank == 0 && step % 5 == 0) {
@@ -1573,6 +1729,37 @@ int main(int argc, char **argv) {
     }
 
     double wall_time = MPI_Wtime() - wall_start;
+    tm_mark(TM_LOOP);
+
+    /* per-rank breakdown (D-061 diagnosis): phase timers, compute, comm,
+       cell updates, blocks, time per cell, node, emulated slowdown */
+    {
+        enum { RT = N_TM + 8 };
+        double mine[RT], *all = (rank == 0) ? malloc((size_t)size * RT * sizeof(double)) : NULL;
+        double work = 0.0, load = 0.0, nbl = 0.0;
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            if (!blocks[i].active) continue;
+            load += blocks[i].cost_ema; nbl += 1.0;
+            work += (double)blocks[i].n * blocks[i].n;
+        }
+        for (int k = 0; k < N_TM; k++) mine[k] = g_tm[k];
+        mine[N_TM] = ps.compute_time; mine[N_TM + 1] = ps.comm_time; mine[N_TM + 2] = ps.shadow_time;
+        mine[N_TM + 3] = sstats.cells; mine[N_TM + 4] = nbl; mine[N_TM + 5] = work > 0 ? load / work * 1e9 : 0.0;
+        mine[N_TM + 6] = node_of[rank]; mine[N_TM + 7] = g_slow;
+        MPI_Gather(mine, RT, MPI_DOUBLE, all, RT, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        if (rank == 0) {
+            printf("RANKTAB rank node");
+            for (int k = 0; k < N_TM; k++) printf(" %s", tm_names[k]);
+            printf(" compute comm shadow cells blocks ns_per_cell slow\n");
+            for (int r = 0; r < size; r++) {
+                const double *a = all + (size_t)r * RT;
+                printf("RANKTAB %d %d", r, (int)a[N_TM + 6]);
+                for (int k = 0; k < N_TM; k++) printf(" %.4f", a[k]);
+                printf(" %.4f %.4f %.4f %.0f %.0f %.3f %.1f\n", a[N_TM], a[N_TM + 1], a[N_TM + 2], a[N_TM + 3], a[N_TM + 4], a[N_TM + 5], a[N_TM + 7]);
+            }
+            free(all);
+        }
+    }
 
     /* ---------------------------------------------------- final physics diagnostics */
     for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) block_sync64(&blocks[i]);   /* D-060 */
@@ -1595,6 +1782,9 @@ int main(int argc, char **argv) {
                         div_s, div_c, heat_now, heat_initial, heat_injected};
     double glob_d[16];
     MPI_Reduce(loc_d, glob_d, 16, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double kind_l[9] = {ps.apx_kind_steps[0], ps.apx_kind_steps[1], ps.apx_kind_count[0], ps.apx_kind_count[1],
+                        ps.apx_kind_count[2], ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1]}, kind_g[9];
+    MPI_Reduce(kind_l, kind_g, 9, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     double emax = 0.0;
     MPI_Reduce(&ps.err_max, &emax, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     double lim_loc[3] = {(double)ps.approx_reverts, ps.err_over_limit, (double)ps.budget_restores}, lim_glob[3];
@@ -1680,6 +1870,13 @@ int main(int argc, char **argv) {
         printf("METRIC_APPROX_ERROR_SAMPLES: %.0f\n", glob_d[8]);
         printf("METRIC_ERROR_LIMIT: %.4f\n", err_limit);
         printf("METRIC_APPROX_KIND: %s\n", approx_kind_names[g_approx_kind]);
+        printf("METRIC_APPROX_STEPS_COARSE: %.0f\n", kind_g[0]);
+        printf("METRIC_APPROX_STEPS_FP32: %.0f\n", kind_g[1]);
+        printf("METRIC_APPROX_N_COARSE: %.0f\n", kind_g[2]);
+        printf("METRIC_APPROX_N_FP32: %.0f\n", kind_g[3]);
+        printf("METRIC_APPROX_N_UPGRADE: %.0f\n", kind_g[4]);
+        printf("METRIC_ERR_COARSE_MEAN: %.3e\n", kind_g[6] > 0 ? kind_g[5] / kind_g[6] : 0.0);
+        printf("METRIC_ERR_FP32_MEAN: %.3e\n", kind_g[8] > 0 ? kind_g[7] / kind_g[8] : 0.0);
         printf("METRIC_PLAN_MODEL: %s\n", g_plan_legacy ? "legacy" : "blocks");
         printf("METRIC_ERROR_BUDGET: %.4f\n", err_budget);
         printf("METRIC_BUDGET_RESTORES: %.0f\n", lim_glob[2]);

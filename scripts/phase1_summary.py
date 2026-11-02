@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summary of phase1_check.sh (D-060) and engine_check.sh (D-061).
+"""Summary of phase1_check.sh (D-060), engine_check.sh (D-061) and phase2_check.sh (D-062).
 
-Usage: python3 scripts/phase1_summary.py results/phase1   (or results/engine)
+Usage: python3 scripts/phase1_summary.py results/phase1   (or results/engine, results/phase2)
 Per workload and ranks per node: wall time (mean, 95 % CI), speed-up over the
 FP64 baseline, compute time, approximate block-steps, per-step shadow error
 and end-to-end error against the FP64 baseline's final fields.
@@ -14,7 +14,8 @@ from pathlib import Path
 from statistics import mean, stdev
 
 T95 = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26}
-ORDER = ["baseline", "proposed-coarse", "proposed-fp32", "apxonly-coarse", "apxonly-fp32"]
+ORDER = ["baseline", "proposed-coarse", "proposed-fp32", "proposed-auto", "apxonly-coarse", "apxonly-fp32",
+         "apxonly-auto", "apxonly-auto-b1e-3", "apxonly-auto-b1e-4"]
 
 
 def ci(v):

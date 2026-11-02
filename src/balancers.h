@@ -11,7 +11,8 @@
  * makes the baselines deadlock-free on a multi-node TCP network.
  */
 
-#define MAX_PLAN 16
+#define MAX_PLAN 16        /* baseline planners */
+#define MAX_PLAN_SL 64     /* SL-HLB plans (D-061: one plan may relieve every slow rank) */
 
 typedef struct {
     int src, dest;
