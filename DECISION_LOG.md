@@ -518,6 +518,51 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-060 · 2026-11-02 · 🟡 Phase 1: FP32 as an approximation knob; vectorised build
+**Decision:** a second approximation kind, `--approx-kind fp32` (default
+`coarse` = unchanged). The approximation action then keeps the block's cells
+and computes it in single precision. The decision engine is the same for both
+kinds, only the predicted cost ratio differs (coarse 0.25, FP32 0.55 from the
+phase 0 i9-12900 P-core measurement), so the two kinds can be compared
+one-to-one; spending one budget across both is phase 2.
+**Implementation:**
+* `Block.f32`: FP32 working copy (same layout as `f`). The kernels read and
+  write `f32`; `f` keeps the FP64 data the halo exchange uses: before a pass
+  that reads ghosts they are copied into `f32`, after the write-back the
+  block's outer ring goes back into `f`. So the halo exchange, the physical
+  boundary conditions and migration are unchanged (FP32 blocks travel as FP64
+  and stay FP32 on the receiver, header field 9). `block_sync64/32` around
+  the perturbation event and before the final diagnostics.
+* Kernels written once per precision (`DEFINE_KERNELS` in `solvers.c`) with
+  `restrict` pointers and `omp simd` (residual sum as a SIMD reduction).
+* Error: an FP64 shadow step from the block's state at the same resolution,
+  `||R64 - R32|| / ||R64||` with the usual floor; FP32 blocks are sampled on
+  their first step and every 16 steps (coarse: every 4), because their error is
+  ~4e-8 and steady and a sample costs a full FP64 step. Budget, limit and
+  revert rules are the same as for coarse blocks.
+* FP32 blocks keep AMR (indicator on `f32`); coarse blocks still keep their
+  level. With AMR frozen the FP32 runs had a 1e-3 end-to-end error: blocks
+  that should have refined stayed at their level for the long time FP32
+  blocks remain approximated (their budget is never spent).
+* Build: `-O3 -march=native -fopenmp-simd` (was `-O2`) for every balancer.
+  Same compiler on all nodes, ISO C mode, so no FMA contraction: old and new
+  FP64 builds give **bit-identical** final fields (heat and Navier, WSL); the
+  heat and Ghia validations are unchanged.
+**WSL results (8 ranks, 60 steps, default domain; laptop timing is noisy,
+compute time is the reliable column):** approximation-only, FP32 vs coarse:
+heat compute 1.28 s vs 1.40 s (FP64 baseline 1.49 s), Navier 2.08 s vs
+2.74 s (baseline 3.01 s); per-step error 3.9e-8 vs 1.4e-5 (heat) and 3.1e-8 vs
+1.2e-3 (Navier); end-to-end error against the FP64 baseline 3.6e-8 vs 4.7e-4
+(heat) and 7.9e-8 vs 3.4e-4 (Navier). The new FP64 build itself is ~1.15×
+faster in the simulator (less than the 1.9× of the n = 128 benchmark: AMR
+blocks of 256² do not fit in cache, and halo and bookkeeping are unchanged).
+SL-HLB's own engine (`proposed`) approximates rarely in these short runs
+(carbon gate: no new approximation on a clean grid; α weighting), so its two
+kinds differ little here.
+**Cluster check:** `phase1_check.sh` (5 variants × heat/Navier × 8 and 16
+ranks per node, 5 trials, end-to-end error against the FP64 baseline).
+**Not verified:** cluster.
+
 ### D-059 · 2026-11-01 · 🟡 New direction: fidelity as a resource; phase 0 checks
 **Author's decision (2026-10-30):** the hybrid-AI engine leaves the main paper.
 New paper: error-budgeted, carbon-elastic load balancing on heterogeneous

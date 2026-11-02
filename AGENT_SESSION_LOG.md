@@ -6,6 +6,22 @@ verified, what is still open. Decision rationale lives in DECISION_LOG.md
 
 ---
 
+## Session 31 · 2026-11-02 · Phase 1: FP32 knob (D-060)
+
+**Goal (author):** start phase 1 (precision knob in the simulator).
+**Done:** `--approx-kind coarse|fp32`; FP32 working copy per block with FP64
+halo data; kernels per precision with restrict + omp simd; FP64 same-resolution
+shadow error; FP32 blocks keep AMR; FP32 shadow every 16 steps; build `-O3
+-march=native -fopenmp-simd`; `phase1_check.sh`, `scripts/phase1_summary.py`,
+package entry; DECISION_LOG D-060; README, AGENTS.
+**Verified (WSL):** old and new FP64 builds bit-identical (final fields, heat
+and Navier); heat/Ghia validation unchanged; FP32 approximation-only: compute
+−14 % (heat) / −31 % (Navier) vs FP64, end-to-end error 4e-8 / 8e-8 (coarse:
+5e-4 / 3e-4); `phase1_check.sh` runs end to end on one node.
+**Not verified:** cluster (P/E cores, timing).
+
+---
+
 ## Session 30 · 2026-11-02 · Phase 0 cluster results (D-059)
 
 **Goal (author):** analyse `phase0_results_20261102_092800.tar.gz`.
