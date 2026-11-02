@@ -15,6 +15,7 @@
 
 typedef struct {
     int src, dest;
+    int id;            /* block to move, or -1: the source picks (D-061) */
 } MigrationPair;
 
 /* Repeatedly move one block from the most- to the least-loaded rank. */

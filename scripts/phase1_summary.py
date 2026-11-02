@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summary of phase1_check.sh (D-060): FP32 vs coarse approximation.
+"""Summary of phase1_check.sh (D-060) and engine_check.sh (D-061).
 
-Usage: python3 scripts/phase1_summary.py results/phase1
+Usage: python3 scripts/phase1_summary.py results/phase1   (or results/engine)
 Per workload and ranks per node: wall time (mean, 95 % CI), speed-up over the
 FP64 baseline, compute time, approximate block-steps, per-step shadow error
 and end-to-end error against the FP64 baseline's final fields.
@@ -43,8 +43,9 @@ def main() -> None:
             bm = mean(base) if base else None
             print(f"\n== {wl}, {ppr} ranks per node")
             print(f"{'variant':16s} {'n':>2s} {'wall s':>8s} {'+-95%':>7s} {'speed-up':>8s} {'compute s':>9s}"
-                  f" {'apx blk-st':>10s} {'step err mean':>13s} {'step err max':>12s} {'final L2':>9s} {'final Linf':>10s}")
-            for v in ORDER:
+                  f" {'comm s':>7s} {'mig':>5s} {'apx blk-st':>10s} {'step err mean':>13s} {'step err max':>12s} {'final L2':>9s} {'final Linf':>10s}")
+            seen = [r["variant"] for r in rows if r["workload"] == wl and int(r["ppr"]) == ppr]
+            for v in [x for x in ORDER if x in seen] + [x for x in dict.fromkeys(seen) if x not in ORDER]:
                 rs = [r for r in g.get((wl, ppr, v), []) if fnum(r["wall_time"]) is not None]
                 if not rs:
                     continue
@@ -53,7 +54,7 @@ def main() -> None:
                 mx = lambda k: max(fnum(r[k]) or 0.0 for r in rs)
                 sp = f"{bm / mean(w):7.3f}x" if bm else "     -"
                 print(f"{v:16s} {len(w):2d} {mean(w):8.3f} {ci(w):7.3f} {sp:>8s} {m('compute_time'):9.2f}"
-                      f" {m('approx_block_steps'):10.0f} {m('err_mean'):13.2e} {mx('err_max'):12.2e}"
+                      f" {m('comm_time'):7.1f} {m('migrations'):5.1f} {m('approx_block_steps'):10.0f} {m('err_mean'):13.2e} {mx('err_max'):12.2e}"
                       f" {m('final_l2'):9.2e} {mx('final_linf'):10.2e}")
     if fails:
         print(f"\n[!] {len(fails)} failed runs:", ", ".join(f"{r['workload']}/{r['ppr']}/{r['variant']}/{r['trial']}" for r in fails))

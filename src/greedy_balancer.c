@@ -57,6 +57,7 @@ int greedy_plan(const double *pressures, const int *nblocks, int size,
 
         out[n].src = hot;
         out[n].dest = cold;
+        out[n].id = -1;
         n++;
         p[hot] -= unit;  nb[hot]--;
         p[cold] += unit; nb[cold]++;

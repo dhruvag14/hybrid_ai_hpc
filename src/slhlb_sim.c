@@ -367,7 +367,7 @@ static int pick_hilbert_outlier(const Domain *d, Block *blocks, int step) {
 }
 
 /* ====================================================== decision engine */
-typedef struct { double load, nblocks, bytes, max_n, load_var, mig_time, equiv; } RankInfo;
+typedef struct { double load, nblocks, bytes, max_n, load_var, mig_time, equiv, tpc; } RankInfo;   /* tpc: s per cell (D-061) */
 /*
  * Plan evaluation, all inputs measured (D-053): for the current loads the
  * engine builds three migration plans -- the greedy plan (up to MAX_PLAN
@@ -398,30 +398,95 @@ typedef struct {
     double apx_benefit;               /* alpha-weighted, used by SL-HLB      */
 } PlanEval;
 
-static void value_plan(const RankInfo *info, int size, const MigrationPair *mv, int n, double scale,
+/* Block table (D-061): measured cost (seconds per step on its owner; < 0 =
+   locked) and cells per side of every block, replicated each step so every
+   rank values the same plans with the blocks that would really move. */
+static double *g_bt_cost = NULL;
+static int *g_bt_n = NULL;
+static const Domain *g_bt_dom = NULL;
+static double g_face_bytes = 8.0;   /* bytes per face cell per step (fields x stages x substeps x 8) */
+static int g_plan_legacy = 0;       /* --plan-model legacy: the pre-D-061 average-block model */
+
+/* Off-node halo time per step that moving block id from s to d changes: a
+   face to a neighbour on another node costs face bytes / network bandwidth on
+   both sides. Applied to p[] when p != NULL, else accumulated for s and d. */
+static void halo_change(const int *own, int id, int s, int d, int n, double *p, double *ds, double *dd) {
+    int M = g_bt_dom->M, bx = id % M, by = id / M;
+    double ft = n * g_face_bytes / g_net_bw;
+    int nbr[4] = {bx > 0 ? id - 1 : -1, bx < M - 1 ? id + 1 : -1, by > 0 ? id - M : -1, by < M - 1 ? id + M : -1};
+    for (int f = 0; f < 4; f++) {
+        if (nbr[f] < 0) continue;
+        int o = own[nbr[f]];
+        double before = (node_of[o] != node_of[s]) ? ft : 0.0, after = (node_of[o] != node_of[d]) ? ft : 0.0;
+        if (p) { p[s] -= before; p[d] += after; p[o] += after - before; continue; }
+        *ds -= before; *dd += after;
+        if (o == s) *ds += after - before;
+        else if (o == d) *dd += after - before;
+    }
+}
+
+static void value_plan(const RankInfo *info, int size, MigrationPair *mv, int n, double scale,
                        double *gain, double *cost, double *noise) {
     double *p = malloc((size_t)size * sizeof(double)), *nb = malloc((size_t)size * sizeof(double));
-    double *cr = calloc((size_t)size, sizeof(double));
+    double *cr = calloc((size_t)size, sizeof(double)), *nodeb = calloc((size_t)size, sizeof(double));
     double before = 0.0, after = 0.0, var = 0.0;
     for (int r = 0; r < size; r++) {
         p[r] = info[r].load; nb[r] = info[r].nblocks;
         if (p[r] > before) before = p[r];
     }
+    int legacy = g_plan_legacy || !g_bt_cost || !g_bt_dom;
+    int nbk = legacy ? 0 : g_bt_dom->nb;
+    int *own = legacy ? NULL : malloc((size_t)nbk * sizeof(int));
+    char *used = legacy ? NULL : calloc((size_t)nbk, 1);
+    if (own) memcpy(own, g_bt_dom->owner, (size_t)nbk * sizeof(int));
     for (int k = 0; k < n; k++) {
         int s = mv[k].src, d = mv[k].dest;
+        mv[k].id = -1;
         if (s < 0 || d < 0 || s == d || nb[s] <= 1.0) continue;
-        double unit = p[s] / nb[s];
-        p[s] -= unit; nb[s] -= 1.0; p[d] += unit; nb[d] += 1.0;
-        double bytes = info[s].nblocks > 0 ? info[s].bytes / info[s].nblocks : 0.0;
+        double bytes;
+        if (legacy) {
+            double unit = p[s] / nb[s];
+            p[s] -= unit; p[d] += unit;
+            bytes = info[s].nblocks > 0 ? info[s].bytes / info[s].nblocks : 0.0;
+        } else {
+            /* D-061: the block of s that lowers max(load s, load d) most, with
+               its measured cost, scaled by the speed of d's core (time per
+               cell, d / s) and the off-node halo time the move changes. A move
+               that lowers neither is dropped. */
+            double rs = (info[s].tpc > 0.0 && info[d].tpc > 0.0) ? info[d].tpc / info[s].tpc : 1.0;
+            int best = -1;
+            double bestv = (p[s] > p[d] ? p[s] : p[d]) * (1.0 - 1e-9);
+            for (int id = 0; id < nbk; id++) {
+                if (own[id] != s || used[id] || g_bt_cost[id] < 0.0) continue;
+                double c = g_bt_cost[id], ds = 0.0, dd = 0.0;
+                halo_change(own, id, s, d, g_bt_n[id], NULL, &ds, &dd);
+                double ls = p[s] - c + ds, ld = p[d] + c * rs + dd, v = ls > ld ? ls : ld;
+                if (v < bestv) { bestv = v; best = id; }
+            }
+            if (best < 0) continue;
+            double c = g_bt_cost[best];
+            p[s] -= c; p[d] += c * rs;
+            halo_change(own, best, s, d, g_bt_n[best], p, NULL, NULL);
+            own[best] = d; used[best] = 1; mv[k].id = best;
+            bytes = (double)g_bt_dom->nf * g_bt_n[best] * g_bt_n[best] * sizeof(double);
+        }
+        nb[s] -= 1.0; nb[d] += 1.0;
         double bw = (node_of[s] == node_of[d]) ? g_intra_bw : g_net_bw;
         double c = (lat_matrix[s * size + d] * g_net_lat + bytes / bw) * scale;
         cr[s] += c; cr[d] += c;
+        if (node_of[s] != node_of[d]) { nodeb[node_of[s]] += bytes; nodeb[node_of[d]] += bytes; }
         if (g_load_var && g_load_var[s] + g_load_var[d] > var) var = g_load_var[s] + g_load_var[d];
     }
     double cmax = 0.0;
-    for (int r = 0; r < size; r++) { if (p[r] > after) after = p[r]; if (cr[r] > cmax) cmax = cr[r]; }
+    for (int r = 0; r < size; r++) {
+        if (p[r] > after) after = p[r];
+        if (cr[r] > cmax) cmax = cr[r];
+        /* D-061: moves between nodes share each node's network link */
+        if (!legacy && nodeb[r] / g_net_bw * scale > cmax) cmax = nodeb[r] / g_net_bw * scale;
+    }
     *gain = before - after;
     *cost = cmax;
+    free(own); free(used); free(nodeb);
     *noise = (g_noise_k > 0.0) ? g_noise_k * sqrt(var * EMA_VAR_FACTOR / (g_persist > 0 ? g_persist : 1)) : 0.0;
     free(p); free(nb); free(cr);
 }
@@ -456,7 +521,7 @@ static void evaluate_plans(const RankInfo *info, int size, double alpha, double 
     double best_single = -1e30;
     for (int tgt = 0; tgt < size && info[hot].nblocks > 1.0; tgt++) {
         if (tgt == hot) continue;
-        MigrationPair one = {hot, tgt};
+        MigrationPair one = {hot, tgt, -1};
         double g, c, nz;
         value_plan(info, size, &one, 1, scale, &g, &c, &nz);
         if (g <= 0.0) continue;
@@ -563,7 +628,7 @@ static int g_learner = LEARNER_SELECT;     /* D-058: strategy selection by defau
    decision (except hybrid-ai, whose model runs on rank 0), and the "approx
    applied" flag rides on the table sync. 0 = pre-D-050 separate calls. */
 static int g_fused = 1;
-#define EXT 11                         /* doubles per rank in the fused allgather */
+#define EXT 12                         /* doubles per rank in the fused allgather */
 static double *g_scratch[MAX_LOCAL_BLOCKS];
 static size_t g_scratch_len[MAX_LOCAL_BLOCKS];
 
@@ -578,6 +643,17 @@ static double *scratch_for(int i, const Block *b) {
 }
 
 typedef void (*PartUpdate)(const Domain *, Block *, double, SolverStats *, double *, int);
+
+/* Test hook (D-061): SLHLB_EMULATE_SLOW=k makes the upper half of each node's
+   ranks compute k times slower (busy wait after every kernel pass), standing
+   in for the E-cores when testing on a machine without them. Never set on the
+   cluster. */
+static double g_slow = 1.0;
+static void emulate_slow(double t0) {
+    if (g_slow <= 1.0) return;
+    double until = t0 + g_slow * (MPI_Wtime() - t0);
+    while (MPI_Wtime() < until) { }
+}
 
 /* Halo exchange of the first nfx fields with the interior cells of every
    block computed while the messages are in flight. The block data is not
@@ -594,6 +670,7 @@ static void exchange_overlapped(Domain *d, Block *blocks, double dt, PerfState *
             if (!b->active) continue;
             double t0 = MPI_Wtime();
             fn(d, b, dt, st, scratch_for(i, b), PART_INTERIOR);
+            emulate_slow(t0);
             block_time[i] += MPI_Wtime() - t0;
             tc = MPI_Wtime();
             domain_exchange_progress(&hx);
@@ -607,6 +684,7 @@ static void exchange_overlapped(Domain *d, Block *blocks, double dt, PerfState *
 static void finish_block(Domain *d, Block *b, int i, double dt, double *block_time, SolverStats *st, PartUpdate fn) {
     double t0 = MPI_Wtime();
     fn(d, b, dt, st, scratch_for(i, b), g_overlap ? PART_RING : PART_ALL);
+    emulate_slow(t0);
     block_time[i] += MPI_Wtime() - t0;
 }
 
@@ -884,6 +962,12 @@ int main(int argc, char **argv) {
     int node_rank = 0;
     MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node_comm);
     MPI_Comm_rank(node_comm, &node_rank);
+    {
+        int node_size = 1;
+        MPI_Comm_size(node_comm, &node_size);
+        const char *es = getenv("SLHLB_EMULATE_SLOW");
+        if (es && atof(es) > 1.0 && node_rank >= node_size / 2) g_slow = atof(es);
+    }
 
     enum Balancer balancer = BALANCER_PROPOSED;
     enum Workload workload = WORKLOAD_HEAT;
@@ -927,6 +1011,7 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             g_learner = !strcmp(v, "ac") ? LEARNER_AC : (!strcmp(v, "model") ? LEARNER_MODEL : LEARNER_SELECT);
         }
+        else if (!strcmp(a, "--plan-model") && more) g_plan_legacy = !strcmp(argv[++i], "legacy");
         else if (!strcmp(a, "--approx-kind") && more) g_approx_kind = !strcmp(argv[++i], "fp32") ? APPROX_FP32 : APPROX_COARSE;
         else if (!strcmp(a, "--ref-out") && more) ref_out = argv[++i];
         else if (!strcmp(a, "--ref-in") && more) ref_in = argv[++i];
@@ -1039,6 +1124,11 @@ int main(int argc, char **argv) {
     }
 
     RankInfo *info = malloc((size_t)size * sizeof(RankInfo));
+    double *bt = malloc((size_t)2 * dom.nb * sizeof(double));            /* block table (D-061) */
+    g_bt_cost = malloc((size_t)dom.nb * sizeof(double));
+    g_bt_n = malloc((size_t)dom.nb * sizeof(int));
+    g_bt_dom = &dom;
+    g_face_bytes = 8.0 * substeps * (workload == WORKLOAD_NAVIER ? 5.0 : 1.0);   /* (u,v,p) + (u,v) per substep */
     double *ext = malloc((size_t)size * EXT * sizeof(double));
     long gathered_migrations = 0;
     int *nblocks_int = malloc((size_t)size * sizeof(int));
@@ -1165,7 +1255,8 @@ int main(int argc, char **argv) {
         cycle_mark = now;
 
         /* --- measured per-rank load */
-        RankInfo mine = {0.0, 0.0, 0.0, 0.0, 0.0, ps.mig_step, 0.0};  /* moves of the previous step */
+        RankInfo mine = {0.0, 0.0, 0.0, 0.0, 0.0, ps.mig_step, 0.0, 0.0};  /* moves of the previous step */
+        double work = 0.0;                                       /* cell updates per step, FP64-equivalent */
         ps.mig_step = 0.0;
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
             if (!blocks[i].active) continue;
@@ -1174,16 +1265,19 @@ int main(int argc, char **argv) {
             mine.equiv += nfull * nfull * substeps;
             mine.bytes += block_payload_bytes(&blocks[i]);
             if (blocks[i].n > mine.max_n) mine.max_n = blocks[i].n;
+            double fp = (blocks[i].approx && blocks[i].approx_kind == APPROX_FP32) ? FP32_COST_RATIO : 1.0;
+            work += (double)blocks[i].n * blocks[i].n * fp;
         }
+        mine.tpc = work > 0.0 ? mine.load / work : 0.0;   /* measured speed of this rank's core (D-061) */
         if (g_fused) {
             double my[EXT] = {mine.load, mine.nblocks, mine.bytes, mine.max_n,
-                              ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv};
+                              ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv, mine.tpc};
             MPI_Allgather(my, EXT, MPI_DOUBLE, ext, EXT, MPI_DOUBLE, MPI_COMM_WORLD);
             double es = 0.0, en = 0.0;
             gathered_migrations = 0;
             for (int r = 0; r < size; r++) {
                 info[r].load = ext[r * EXT]; info[r].nblocks = ext[r * EXT + 1];
-                info[r].bytes = ext[r * EXT + 2]; info[r].max_n = ext[r * EXT + 3]; info[r].load_var = ext[r * EXT + 8]; info[r].mig_time = ext[r * EXT + 9]; info[r].equiv = ext[r * EXT + 10];
+                info[r].bytes = ext[r * EXT + 2]; info[r].max_n = ext[r * EXT + 3]; info[r].load_var = ext[r * EXT + 8]; info[r].mig_time = ext[r * EXT + 9]; info[r].equiv = ext[r * EXT + 10]; info[r].tpc = ext[r * EXT + 11];
                 es += ext[r * EXT + 4]; en += ext[r * EXT + 5]; gathered_migrations += (long)ext[r * EXT + 6];
             }
             if (en > 0) ps.err_est = es / en;
@@ -1192,7 +1286,7 @@ int main(int argc, char **argv) {
             double el[2] = {ps.err_sum, (double)ps.err_samples}, eg[2] = {0, 0};
             MPI_Reduce(el, eg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
             if (rank == 0 && eg[1] > 0) ps.err_est = eg[0] / eg[1];
-            MPI_Allgather(&mine, 7, MPI_DOUBLE, info, 7, MPI_DOUBLE, MPI_COMM_WORLD);
+            MPI_Allgather(&mine, 8, MPI_DOUBLE, info, 8, MPI_DOUBLE, MPI_COMM_WORLD);
             if (balancer == BALANCER_HYBRID_AI && g_learner == LEARNER_SELECT)
                 MPI_Bcast(&cycle_t, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);       /* same selector input everywhere */
         }
@@ -1253,6 +1347,20 @@ int main(int argc, char **argv) {
         }
         int persist_ok = (hysteresis <= 1) || (imb_streak >= hysteresis);
 
+        /* --- block table for the plan valuation (D-061): one Allreduce */
+        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_plan_legacy) {
+            memset(bt, 0, (size_t)2 * dom.nb * sizeof(double));
+            for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+                const Block *b = &blocks[i];
+                if (!b->active) continue;
+                double c = b->cost_ema > 1e-9 ? b->cost_ema : 1e-9;
+                bt[b->id] = (b->locked_until > step) ? -c : c;
+                bt[dom.nb + b->id] = b->n;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            for (int id = 0; id < dom.nb; id++) { g_bt_cost[id] = bt[id]; g_bt_n[id] = (int)bt[dom.nb + id]; }
+        }
+
         /* --- decision: list of moves + optional approximation (same order on all ranks) */
         MigrationPair plan[MAX_PLAN];
         int nplan = 0, approx_src = -1, zoltan_idx = -1, strategy = STRAT_NONE;
@@ -1295,13 +1403,13 @@ int main(int argc, char **argv) {
                 if (best.w > 0.0) {
                     int zd = (rank == best.r) ? my_dest : -1;
                     MPI_Bcast(&zd, 1, MPI_INT, best.r, MPI_COMM_WORLD);
-                    plan[0].src = best.r; plan[0].dest = zd; nplan = 1;
+                    plan[0].src = best.r; plan[0].dest = zd; plan[0].id = -1; nplan = 1;
                 }
                 if (rank != best.r) zoltan_idx = -1;
                 free(gids); free(dest); free(perm); free(lidx); free(xs); free(ys); free(ws);
             }
         } else if (bal_eff != BALANCER_BASELINE) {
-            int msg[3 + 2 * MAX_PLAN];
+            int msg[3 + 3 * MAX_PLAN];
             int replicate = g_fused && bal_eff != BALANCER_HYBRID_AI;    /* same inputs on every rank */
             if (rank == 0 || replicate) {
                 if (bal_eff == BALANCER_GREEDY || bal_eff == BALANCER_DIFFUSION) {
@@ -1321,8 +1429,10 @@ int main(int argc, char **argv) {
                                strat_names[strategy]);
                     if (strategy <= STRAT_SINGLE) {
                         if (persist_ok) {
-                            nplan = pe.nmv[strategy];
-                            for (int k = 0; k < nplan; k++) plan[k] = pe.mv[strategy][k];
+                            /* moves the valuation dropped (no block helps) are skipped (D-061) */
+                            nplan = 0;
+                            for (int k = 0; k < pe.nmv[strategy]; k++)
+                                if (g_plan_legacy || pe.mv[strategy][k].id >= 0) plan[nplan++] = pe.mv[strategy][k];
                         } else { ps.deferred++; strategy = STRAT_NONE; }
                     } else if (strategy == STRAT_APPROX) {
                         /* D-048: no new approximation while the grid is clean */
@@ -1378,8 +1488,9 @@ int main(int argc, char **argv) {
                         strategy = action;
                         if ((action == STRAT_GREEDY || action == STRAT_DIFFUSION) && pe.nmv[action] > 0) {
                             ps.act_mig++;
-                            nplan = pe.nmv[action];
-                            for (int k = 0; k < nplan; k++) plan[k] = pe.mv[action][k];
+                            nplan = 0;
+                            for (int k = 0; k < pe.nmv[action]; k++)
+                                if (g_plan_legacy || pe.mv[action][k].id >= 0) plan[nplan++] = pe.mv[action][k];
                         } else if (action == STRAT_GREEDY || action == STRAT_DIFFUSION) {
                             ps.act_none++; strategy = STRAT_NONE;           /* empty plan */
                         } else if (action == STRAT_SINGLE) {
@@ -1394,17 +1505,17 @@ int main(int argc, char **argv) {
                                 if (node_of[r] == node_of[hot] && (local < 0 || pressures[r] < pressures[local])) local = r;
                             }
                             if (local >= 0 && pressures[local] < avg_p) { cold = local; ps.act_mig_local++; }
-                            if (size > 1) { plan[0].src = hot; plan[0].dest = cold; nplan = 1; }
+                            if (size > 1) { plan[0].src = hot; plan[0].dest = cold; plan[0].id = -1; nplan = 1; }
                         } else if (action == STRAT_APPROX) { ps.act_apx++; approx_src = hot; }
                         else ps.act_none++;
                     }
                 }
                 msg[0] = nplan; msg[1] = approx_src; msg[2] = strategy;
-                for (int k = 0; k < nplan; k++) { msg[3 + 2 * k] = plan[k].src; msg[4 + 2 * k] = plan[k].dest; }
+                for (int k = 0; k < nplan; k++) { msg[3 + 3 * k] = plan[k].src; msg[4 + 3 * k] = plan[k].dest; msg[5 + 3 * k] = plan[k].id; }
             }
-            if (!replicate) MPI_Bcast(msg, 3 + 2 * MAX_PLAN, MPI_INT, 0, MPI_COMM_WORLD);
+            if (!replicate) MPI_Bcast(msg, 3 + 3 * MAX_PLAN, MPI_INT, 0, MPI_COMM_WORLD);
             nplan = msg[0]; approx_src = msg[1]; strategy = msg[2];
-            for (int k = 0; k < nplan; k++) { plan[k].src = msg[3 + 2 * k]; plan[k].dest = msg[4 + 2 * k]; }
+            for (int k = 0; k < nplan; k++) { plan[k].src = msg[3 + 3 * k]; plan[k].dest = msg[4 + 3 * k]; plan[k].id = msg[5 + 3 * k]; }
             if (bal_eff == BALANCER_PROPOSED || bal_eff == BALANCER_HYBRID_AI) ps.strat[strategy]++;
         }
 
@@ -1415,6 +1526,7 @@ int main(int argc, char **argv) {
             int idx = -1;
             if (rank == plan[k].src) {
                 if (zoltan_idx >= 0) idx = zoltan_idx;
+                else if (plan[k].id >= 0) idx = local_index_of(blocks, MAX_LOCAL_BLOCKS, plan[k].id);   /* valued block (D-061) */
                 else if (bal_eff == BALANCER_PROPOSED && strategy == STRAT_SINGLE) idx = pick_hilbert_outlier(&dom, blocks, step);
                 else idx = pick_costliest(blocks, step, 0);
             }
@@ -1568,6 +1680,7 @@ int main(int argc, char **argv) {
         printf("METRIC_APPROX_ERROR_SAMPLES: %.0f\n", glob_d[8]);
         printf("METRIC_ERROR_LIMIT: %.4f\n", err_limit);
         printf("METRIC_APPROX_KIND: %s\n", approx_kind_names[g_approx_kind]);
+        printf("METRIC_PLAN_MODEL: %s\n", g_plan_legacy ? "legacy" : "blocks");
         printf("METRIC_ERROR_BUDGET: %.4f\n", err_budget);
         printf("METRIC_BUDGET_RESTORES: %.0f\n", lim_glob[2]);
         printf("METRIC_ERR_ACC_MAX: %.6e\n", acc_glob[0]);

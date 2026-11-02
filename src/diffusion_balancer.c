@@ -61,6 +61,7 @@ int diffusion_plan(const double *pressures, const int *nblocks, int size,
 
             out[n].src = from;
             out[n].dest = to;
+            out[n].id = -1;
             n++;
             moved = 1;
             p[from] -= unit; nb[from]--;
