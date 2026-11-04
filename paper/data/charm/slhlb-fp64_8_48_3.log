@@ -1,0 +1,211 @@
+SL-HLB v6 | balancer=baseline   | workload=heat   | ranks=24 | steps=300 | seed=1003
+  [domain] 48x48 blocks, 128 cells/block at level 0, max level 0 (finest grid 6144^2)
+  [approx] kind fp32
+  [carbon] data/carbon_trace_uk.csv: 673 points, quartiles 163 / 206 / 232 gCO2/kWh, start index 11
+  [topology] nodes=3  inter-node lat=65.9 us  bw=87.6 MB/s  intra-node lat=0.8 us  bw=13231.0 MB/s
+  [step   0] ci= 50 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step   5] ci=111 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  10] ci=114 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  15] ci=116 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  20] ci=127 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  25] ci=138 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  30] ci=113 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  35] ci= 67 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  40] ci= 65 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  45] ci= 69 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  50] ci=113 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  55] ci=155 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  60] ci=133 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  65] ci=129 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  70] ci=155 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  75] ci=147 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  80] ci=103 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  85] ci= 82 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  90] ci= 90 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step  95] ci=112 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 100] ci=209 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 105] ci=227 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 110] ci=234 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 115] ci=248 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 120] ci=246 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 125] ci=246 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 130] ci=225 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 135] ci=204 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 140] ci=172 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 145] ci=189 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 150] ci=205 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 155] ci=187 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 160] ci=173 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 165] ci=186 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 170] ci=192 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 175] ci=170 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 180] ci=157 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 185] ci=163 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 190] ci=188 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 195] ci=234 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 200] ci=244 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 205] ci=232 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 210] ci=236 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 215] ci=253 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 220] ci=247 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 225] ci=237 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 230] ci=216 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 235] ci=206 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 240] ci=206 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 245] ci=245 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 250] ci=222 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 255] ci=214 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 260] ci=235 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 265] ci=239 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 270] ci=239 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 275] ci=206 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 280] ci=204 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 285] ci=209 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 290] ci=208 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+  [step 295] ci=215 state=NORMAL        alpha=1.00 err=0.00e+00 mig=0 approx=0 finest=128
+RANKTAB rank node solve amr gather control decide exec loop compute comm shadow cells blocks ns_per_cell slow
+RANKTAB 0 0 5.7615 0.0005 0.1130 0.0073 0.0000 0.2159 0.0025 5.5074 0.2460 0.0000 934281216 96 11.798 1.0
+RANKTAB 1 0 5.7694 0.0003 0.1243 0.0001 0.0000 0.2064 0.0001 5.5222 0.2393 0.0000 934281216 96 11.828 1.0
+RANKTAB 2 0 5.7456 0.0007 0.1335 0.0001 0.0000 0.2206 0.0001 5.5193 0.2172 0.0000 934281216 96 11.829 1.0
+RANKTAB 3 0 5.7681 0.0004 0.1366 0.0001 0.0000 0.1952 0.0001 5.5279 0.2307 0.0000 934281216 96 11.842 1.0
+RANKTAB 4 0 5.7621 0.0004 0.1212 0.0001 0.0000 0.2167 0.0000 5.5250 0.2281 0.0000 934281216 96 11.823 1.0
+RANKTAB 5 0 5.7759 0.0002 0.1316 0.0001 0.0000 0.1927 0.0001 5.5220 0.2456 0.0000 934281216 96 11.844 1.0
+RANKTAB 6 0 5.7734 0.0003 0.1084 0.0001 0.0000 0.2184 0.0000 5.5301 0.2344 0.0000 934281216 96 11.849 1.0
+RANKTAB 7 0 5.7842 0.0002 0.1211 0.0001 0.0000 0.1949 0.0001 5.5283 0.2476 0.0000 934281216 96 11.855 1.0
+RANKTAB 8 8 5.4354 0.0002 0.4227 0.0080 0.0000 0.2344 0.0001 5.1811 0.2456 0.0000 934281216 96 11.064 1.0
+RANKTAB 9 8 5.4296 0.0003 0.4430 0.0001 0.0000 0.2278 0.0000 5.1959 0.2249 0.0000 934281216 96 11.093 1.0
+RANKTAB 10 8 5.4034 0.0005 0.4590 0.0001 0.0000 0.2378 0.0000 5.1796 0.2150 0.0000 934281216 96 11.066 1.0
+RANKTAB 11 8 5.4060 0.0005 0.4682 0.0001 0.0000 0.2260 0.0001 5.1949 0.2012 0.0000 934281216 96 11.100 1.0
+RANKTAB 12 8 5.4096 0.0004 0.4558 0.0001 0.0000 0.2348 0.0000 5.2048 0.1946 0.0000 934281216 96 11.146 1.0
+RANKTAB 13 8 5.4209 0.0004 0.4573 0.0001 0.0000 0.2220 0.0001 5.1878 0.2244 0.0000 934281216 96 11.083 1.0
+RANKTAB 14 8 5.4339 0.0003 0.4333 0.0001 0.0000 0.2332 0.0001 5.2312 0.1937 0.0000 934281216 96 11.188 1.0
+RANKTAB 15 8 5.4346 0.0002 0.4438 0.0001 0.0000 0.2219 0.0001 5.1855 0.2395 0.0000 934281216 96 11.071 1.0
+RANKTAB 16 16 5.4520 0.0003 0.4242 0.0060 0.0000 0.2179 0.0001 5.2230 0.2210 0.0000 934281216 96 11.179 1.0
+RANKTAB 17 16 5.4169 0.0005 0.4856 0.0001 0.0000 0.1973 0.0000 5.2138 0.1947 0.0000 934281216 96 11.167 1.0
+RANKTAB 18 16 5.4283 0.0004 0.4889 0.0001 0.0000 0.1828 0.0000 5.1961 0.2239 0.0000 934281216 96 11.114 1.0
+RANKTAB 19 16 5.4464 0.0002 0.4688 0.0001 0.0000 0.1850 0.0000 5.2221 0.2163 0.0000 934281216 96 11.205 1.0
+RANKTAB 20 16 5.4360 0.0003 0.4920 0.0001 0.0000 0.1721 0.0001 5.2167 0.2110 0.0000 934281216 96 11.191 1.0
+RANKTAB 21 16 5.4385 0.0003 0.4956 0.0001 0.0000 0.1659 0.0001 5.2248 0.2060 0.0000 934281216 96 11.202 1.0
+RANKTAB 22 16 5.4530 0.0002 0.4806 0.0001 0.0000 0.1666 0.0001 5.2257 0.2188 0.0000 934281216 96 11.201 1.0
+RANKTAB 23 16 5.4443 0.0003 0.4924 0.0001 0.0000 0.1634 0.0001 5.2274 0.2079 0.0000 934281216 96 11.188 1.0
+
+=== SL-HLB v6 RESULTS (baseline | heat | 24 ranks) ===
+METRIC_WALL_TIME: 6.100588
+METRIC_CELL_UPDATES: 22422749184
+METRIC_THROUGHPUT: 3675506365.84 cells/sec
+METRIC_AVG_CPU_UTIL: 87.08%
+METRIC_COMPUTE_TIME: 127.492657
+METRIC_COMM_TIME: 5.327361
+METRIC_SHADOW_TIME: 0.000000
+METRIC_HALO_BYTES: 530399232
+METRIC_TOTAL_BYTES: 0
+METRIC_MIGRATIONS: 0
+METRIC_MIGRATIONS_WARMUP: 0
+METRIC_APPROXIMATIONS: 0
+METRIC_APPROX_BLOCK_STEPS: 0
+METRIC_APPROX_ERROR_MEAN: 0.000000e+00
+METRIC_APPROX_ERROR_MAX: 0.000000e+00
+METRIC_APPROX_ERROR_SAMPLES: 0
+METRIC_ERROR_LIMIT: 0.0200
+METRIC_APPROX_KIND: fp32
+METRIC_APPROX_STEPS_COARSE: 0
+METRIC_APPROX_STEPS_FP32: 0
+METRIC_APPROX_N_COARSE: 0
+METRIC_APPROX_N_FP32: 0
+METRIC_APPROX_N_UPGRADE: 0
+METRIC_ERR_COARSE_MEAN: 0.000e+00
+METRIC_ERR_FP32_MEAN: 0.000e+00
+METRIC_EFF_RATIO_COARSE: 0.000
+METRIC_EFF_RATIO_FP32: 0.000
+METRIC_COARSE_PROBES: 0
+METRIC_APPROX_DEMOTIONS: 0
+METRIC_DENORMALS_FINAL: 0
+METRIC_FTZ: 1
+METRIC_CALIBRATION_S: 0.0000
+METRIC_HALO_NOSNAP: 0
+METRIC_HALO_COMPRESS: off
+METRIC_HALO_COMPRESS_ERRMAX: 0.000e+00
+METRIC_HALO_RAW_BYTES: 0
+METRIC_PLACEMENT: even
+METRIC_CARBON_FIDELITY: off
+METRIC_CFID_CONVERSIONS: 0
+METRIC_ENERGY_J_CLEAN: 419.425
+METRIC_ENERGY_J_MID: 546.239
+METRIC_ENERGY_J_DIRTY: 260.991
+METRIC_PLAN_MODEL: blocks
+METRIC_ERROR_BUDGET: 0.0100
+METRIC_BUDGET_RESTORES: 0
+METRIC_ERR_ACC_MAX: 0.000000e+00
+METRIC_ERR_ACC_SUM: 0.000000e+00
+METRIC_BUDGET_FACTOR_MEAN: 1.0000
+METRIC_APPROX_BLOCK_STEPS_CLEAN: 0
+METRIC_APPROX_BLOCK_STEPS_MID: 0
+METRIC_APPROX_BLOCK_STEPS_DIRTY: 0
+METRIC_CARBON_STEPS_CLEAN: 99
+METRIC_CARBON_STEPS_MID: 134
+METRIC_CARBON_STEPS_DIRTY: 64
+METRIC_APPROX_CARBON_HELD: 0
+METRIC_NOISE_GATE: 2.00
+METRIC_NOISE_GATED: 0
+METRIC_APPROX_REFUSED: 0
+METRIC_APPROX_REVERTS: 0
+METRIC_APPROX_ERROR_OVER_LIMIT: 0
+METRIC_MAX_LEVEL: 0
+METRIC_BLOCKS_REFINED: 0
+METRIC_HEAT_TOTAL: 35.168928
+METRIC_HEAT_INJECTED: 0.350354
+METRIC_HEAT_CONSERVATION_ERR: 0.000000e+00
+METRIC_STATE_CHANGES: 0
+METRIC_CARBON_THRIFT_STEPS: 0
+METRIC_ALPHA_FINAL: 1.000000
+METRIC_ALPHA_MIN: 1.000000
+METRIC_ALPHA_MAX: 3.500000
+METRIC_REAL_RAPL_ENERGY_JOULES: 1226.6547
+METRIC_RAPL_DRAM_JOULES: 0.0000
+METRIC_RAPL_PSYS_JOULES: 0.0000
+METRIC_REAL_RAPL_POWER_WATTS: 201.07
+METRIC_RAPL_NODES_SAMPLED: 3
+METRIC_CARBON_BASIS: package+dram
+METRIC_CARBON_GRAMS_RAPL: 0.061523
+METRIC_CARBON_INTENSITY_MEAN: 181.57
+METRIC_CARBON_TRACE: data/carbon_trace_uk.csv
+METRIC_ONNX_RELOADS: 0
+METRIC_ONLINE_TRAIN_TRIGGERS: 0
+METRIC_ACTION_MIGRATIONS: 0
+METRIC_ACTION_APPROX: 0
+METRIC_ACTION_MIGRATIONS_LOCAL: 0
+METRIC_ACTION_NONE: 0
+METRIC_STRATEGY_GREEDY: 0
+METRIC_STRATEGY_DIFFUSION: 0
+METRIC_STRATEGY_SINGLE: 0
+METRIC_STRATEGY_APPROX: 0
+METRIC_STRATEGY_NONE: 0
+METRIC_RL_GUIDED: 0
+METRIC_LEARNER: strategy-selection
+METRIC_CALIB_SAMPLES: 0
+METRIC_CALIB_RATIO_GREEDY: 0.0000
+METRIC_CALIB_RATIO_DIFFUSION: 0.0000
+METRIC_CALIB_RATIO_SINGLE: 0.0000
+METRIC_CALIB_RATIO_APPROX: 0.0000
+METRIC_CALIB_RATIO_COST: 0.0000
+METRIC_SEED: 1003
+METRIC_NODES: 3
+METRIC_NET_LATENCY_US: 65.93
+METRIC_NET_BANDWIDTH_MBPS: 87.65
+METRIC_NET_INTRA_BANDWIDTH_MBPS: 13231.03
+METRIC_SUBSTEPS: 2
+METRIC_ZOLTAN_INTERVAL: 1
+METRIC_BLOCKS_PER_SIDE: 48
+METRIC_BLOCK_CELLS: 128
+METRIC_LMAX: 0
+METRIC_HALO_MESSAGES: 61880
+METRIC_OVERLAP: 1
+METRIC_HALO_AGGREGATE: 1
+METRIC_FUSED_COLLECTIVES: 1
+METRIC_HYSTERESIS: 1
+METRIC_DEFERRED_ACTIONS: 0
+METRIC_ABLATION: none
+METRIC_FINAL_REF: none
+METRIC_AMR_HASH: 0000000000000000
+METRIC_SHADOW_LINF_MAX: 0.000000e+00
+METRIC_PERTURB: -1 0.000e+00 random

@@ -49,6 +49,7 @@ faster on domains four and 16 times larger. On a uniform grid our FP64 code runs
 at \AmxOursPMin--\AmxOursPMax$\times$ the throughput of AMReX on P-cores;
 AMReX's compile-time FP32 is faster than our bounded run-time precision on
 the normal network, while on the slow network our compressed halos beat it.
+Charm++'s load balancers, on the same problem, only slowed it down.
 The bound held in all \BoundAllRuns{}
 runs that tracked it, \BoundRatioFP--\AdvBoundRatioFP$\times$ above the
 measured error. Given a tolerance, a run starts in full precision and spends
@@ -112,8 +113,9 @@ nodes, included in the bound.
 \end{enumerate}
 Everything is measured on bare metal: run time, RAPL energy per node, carbon
 from a recorded UK grid trace, and the end-to-end error against an FP64
-reference run with the same AMR history, and we compare throughput with
-AMReX~\cite{zhang2019} on the same cluster. We also report three negative
+reference run with the same AMR history, and we compare with
+AMReX~\cite{zhang2019} and with Charm++'s load balancers~\cite{kale1993} on
+the same cluster. We also report three negative
 results, which we consider as useful as the positive ones.
 
 % ===================================================================
@@ -152,7 +154,8 @@ collectives~\cite{huang2024}. We compress point-to-point halos between nodes
 only, with a simple 16-bit quantizer whose error enters our bound.
 
 \textbf{Load balancing for heterogeneous nodes.} Speed-aware balancing is
-known from object-based runtimes such as Charm++~\cite{kale1993}; we use a
+known from object-based runtimes such as Charm++~\cite{kale1993}, which we
+compare with in Section~\ref{sec:charm}; we use a
 contention-aware calibration and keep the partition contiguous along the
 Hilbert curve. Asynchrony-tolerant schemes~\cite{aditya2017} relax halo
 synchrony; we keep synchronous halos.
@@ -340,8 +343,8 @@ normal network (phase two) adds advection--diffusion at the same
 configuration and, for Sections~\ref{sec:evtol} and~\ref{sec:scale}, a
 $24\times24$ domain (four times larger) for \BigSteps{} steps with three
 seeds, a $48\times48$ domain (16 times larger) and runs of \LongSteps{}
-steps. Section~\ref{sec:amrex} adds \AmxRuns{} runs against AMReX on a
-uniform grid, and Section~\ref{sec:evns} a third campaign of \NsRuns{}
+steps. Sections~\ref{sec:amrex} and~\ref{sec:charm} add \AmxRuns{} runs
+against AMReX and \ChmRuns{} against Charm++ on a uniform grid, and Section~\ref{sec:evns} a third campaign of \NsRuns{}
 long runs. Ratios are paired by seed; $^\circ$ marks a ratio whose
 95\,\% interval of the mean log-ratio includes 1. Errors are end-to-end,
 against the FP64 reference.
@@ -390,7 +393,9 @@ node runs \ScaleFastMin--\ScaleFastMax$\times$ the speed of 8 per node on
 the normal network and \ScaleSlowMin--\ScaleSlowMax$\times$ on the slow
 one. Too little work per rank is not the cause: with \HugeBlocksRank{}
 blocks per rank on a 16 times larger domain, 16 per node is still slower
-(Section~\ref{sec:scale}); the nodes' memory bandwidth is used up.
+(Section~\ref{sec:scale}). Charm++ and AMReX gain nothing from the
+E-cores either, since the memory bandwidth is used up, but lose less
+(Section~\ref{sec:charm}).
 
 Advection--diffusion, the second workload with a guarantee, behaves like
 heat: FP32 blocks are \AdvFPSpMin$\times$ faster, the full system
@@ -567,6 +572,41 @@ without either. On the slow network the picture turns: AMReX FP32 gains only
 reaches \AmxFullSlowFour$\times$ and \AmxFullSlowEight$\times$ AMReX FP64 at
 4 and 8 ranks per node (\AmxFullSlowSixteen$\times$ with E-cores).
 
+\subsection{Comparison with Charm++'s load balancers}\label{sec:charm}
+\begin{table}[t]
+\caption{The uniform heat problem of Table~\ref{tab:amrex} in Charm++~8.1
+(one migratable chare per $128^2$ block), \ChmTrials{} trials: FP64
+throughput without load balancing, and throughput relative to it, paired by
+trial. Balancers run every 100 steps.}
+\label{tab:charm}
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\input{generated/fid_tab_charm.tex}
+\end{table}
+Charm++~\cite{kale1993} is the established answer to load imbalance on
+heterogeneous processors: the work is split into migratable objects, which
+the runtime moves according to their measured loads. We ran the same heat
+problem with each block as a chare (Table~\ref{tab:charm}), balanced by
+GreedyLB and RefineLB, with all PEs assumed equal (the default) or
+rate-aware, where each PE's measured speed scales the object loads. Without
+balancing, Charm++ and our FP64 code are equally fast on P-cores
+(\ChmOursPMin$\times$). Every balancer slowed the run down. GreedyLB, which
+reassigns all blocks by load alone, ran at
+\ChmGreedyMin--\ChmGreedyMax$\times$, rate-aware or not: it scattered
+neighbouring blocks over the nodes, left up to \ChmGreedyEmptyMax{} PEs
+empty, and at 16 per node put only
+\ChmGreedyEcoreMin--\ChmGreedyEcoreMax\,\% of the blocks on E-cores. RefineLB
+moved no block, but its measurements and synchronisation cost
+\ChmRefineMin--\ChmRefineMax$\times$. With E-cores holding half the blocks
+under the default map, Charm++ runs at \ChmFlatMin--\ChmFlatMax$\times$ its
+8-per-node throughput: they add no memory bandwidth. Our code loses more
+there (\ChmOwnFlatMin--\ChmOwnFlatMax$\times$), and speed placement recovers
+only \ChmSpeedMin--\ChmSpeedMax$\times$ of it; that loss is our
+implementation's, not the hardware's. Compiled for FP32, Charm++ gains
+\ChmFPBigMin--\ChmFPBigMax$\times$ on $48^2$ blocks (\ChmFPCache$\times$ on
+$24^2$ at 8 per node, where the working set fits in L3, as with AMReX); our
+full system, with its bound, reaches \ChmFullBigMin--\ChmFullBigMax$\times$
+there.
+
 \subsection{Carbon versus accuracy}
 \begin{figure*}[t]
 \centering
@@ -676,8 +716,9 @@ with the number of refinements, so on long runs with frequent refinement it
 holds but becomes uninformative, and the tolerance controller relies on a
 forecast of that growth. RAPL measures package energy, not the whole node.
 The slow network is emulated with traffic control, and phase two ran on the
-normal network only. The AMReX comparison covers one uniform heat problem,
-with a driver we wrote.
+normal network only. The AMReX and Charm++ comparisons cover one uniform heat problem, with
+drivers we wrote; Charm++'s communication-aware balancers were not
+tried.
 
 % ===================================================================
 \section{Conclusion}

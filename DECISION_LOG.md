@@ -518,6 +518,87 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-082 · 2026-11-04 · Charm++ baseline: an established load balancer on P- and E-cores
+**Problem:**
+* The paper claims that moving work does not pay on these nodes, and that
+  even speed placement cannot make the E-cores useful.
+* A reviewer will ask whether an established load balancer does better.
+
+**Decision:**
+* `charm_bench/heat` implements the same uniform FTCS heat problem as the
+  AMReX baseline in Charm++ v8.1.0 (released 2026-10-13; the v9 releases
+  are alphas).
+  * Each 128² block is a migratable chare in a 2D chare array.
+  * Ghosts are exchanged by SDAG messages, matched by step number.
+  * Charm++ measures object loads and balances them at AtSync every 100
+    steps.
+* It is built on the MPI machine layer, so it is launched by `mpirun` with
+  the same binding as `slhlb_sim`. FP64 and FP32 builds.
+* `charm_setup.sh` builds Charm++ and the baseline on the master and copies
+  them to the workers.
+* `charm_campaign.sh <regime>` runs the following variants on 24² and 48²
+  blocks, at 8 and 16 ranks per node, 3 trials:
+
+  | variant | what it is |
+  |---|---|
+  | charm-fp64 | default block map, no LB |
+  | charm-greedy0 | GreedyLB, PEs assumed equal (the Charm++ default) |
+  | charm-greedy | GreedyLB with `+LBTestPESpeed` (rate-aware) |
+  | charm-refine | RefineLB, rate-aware |
+  | charm-fp32 | FP32 build, no LB |
+  | slhlb-fp64 | our code, FP64, even placement |
+  | slhlb-speed | our code, FP64, speed placement |
+  | slhlb-full | our code, FP32 + speed placement + q16 halos |
+
+  * Rate-aware means each PE's speed comes from a 0.2 s CPU-timing loop
+    (`LDProcessorSpeed`), and the object loads are scaled by it.
+  * Each run reports blocks per PE, and how many blocks sit on E-core PEs
+    (from `/sys/devices/cpu_atom/cpus`).
+
+**WSL test** (12 ranks, 3072², 200 + 10 steps):
+* The field maximum (1098.574149) and sum (3068337503) are identical to
+  AMReX FP64, with and without load balancing.
+* FP64 takes 1.00 s, against 0.98 s for AMReX; FP32 takes 0.63 s.
+* The balancers run and move blocks (43–53 per PE with Greedy).
+* `slhlb_sim --placement speed` in FP64 runs.
+* The Charm++ build needs `-j4` in WSL (7 GB); `-j16` was killed.
+
+**Cluster result** (`charm_fast_results_20261104_221538`, copied to
+`paper/data/charm/` with the logs; 96 runs, none failed). All ratios are
+relative to Charm++ FP64 without load balancing, paired by trial.
+* **Same field:** all Charm++ FP64 runs end with the same field maximum,
+  with and without load balancing.
+* **Equal FP64 speed on P-cores:** our FP64 runs at 0.99× Charm++ FP64 at
+  8 per node.
+* **Every balancer slowed the run:**
+  * GreedyLB: 0.11–0.15×, the same with or without `+LBTestPESpeed`. It
+    scatters neighbouring blocks over the nodes, leaves up to 7 PEs empty
+    (12 of 24 runs had an empty PE), and at 16 per node puts only 20–29 %
+    of the blocks on E-cores.
+  * RefineLB: moved no block, yet 0.66–0.90×, from the cost of measuring and
+    synchronising.
+* **E-cores:** Charm++ at 16 per node, with half the blocks on E-cores,
+  keeps 0.91–0.99× of its 8-per-node throughput; ours keeps only
+  0.67–0.72×, and speed placement recovers 1.07–1.09×.
+  * The nodes' bandwidth is saturated, so the E-cores add nothing to
+    either code.
+  * Our larger loss at 16 per node is our implementation's, not the
+    hardware's.
+  * The paper's placement paragraph (written for D-081) said only
+    "memory bandwidth", which was incomplete; it is now corrected.
+* **FP32:**
+  * Charm++ FP32 is 1.88–1.98× faster on 48² blocks.
+  * On 24² blocks at 8 per node it is 6.08×, because the working set fits
+    in L3, as with AMReX.
+  * Our full system is 1.20–1.43× on 48² and 2.13× on 24² at 8 per node.
+* **Paper:**
+  * New subsection `sec:charm` with `tab:charm`, after the AMReX
+    subsection.
+  * Updated: the abstract, the introduction, related work, the setup, the
+    placement paragraph and the threats (communication-aware Charm++
+    balancers not tried).
+  * The paper is now 9 pages: references 14–30 are on page 9.
+
 ### D-081 · 2026-11-04 · Larger domain and long runs (x5, x6)
 **Problem:**
 * Runs last seconds, and the largest domain was 24² blocks.

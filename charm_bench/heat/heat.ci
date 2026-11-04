@@ -1,0 +1,46 @@
+// Charm++ baseline for the fidelity paper (D-082): interface file.
+// A 2D chare array of nb x nb blocks; each owns bc x bc cells plus a ghost
+// ring. Phase 0 = untimed warm-up, phase 1 = timed steps with AtSync load
+// balancing every lbperiod steps.
+mainmodule heat {
+  readonly CProxy_Main mainProxy;
+  readonly CProxy_Block blockProxy;
+  readonly int nb;
+  readonly int bc;
+  readonly int nsteps;
+  readonly int warmup;
+  readonly int lbperiod;
+  readonly double rcoef;
+
+  mainchare Main {
+    entry Main(CkArgMsg* m);
+    entry [reductiontarget] void warmed();
+    entry [reductiontarget] void doneSum(double s);
+    entry [reductiontarget] void doneMax(double m);
+    entry [reductiontarget] void placed(int n, int counts[n]);
+  };
+
+  array [2D] Block {
+    entry Block(void);
+    entry void ghost(int step, int dir, int n, real_t g[n]);
+    entry void resumeLB();
+    entry void report();
+    entry void run(int phase) {
+      serial { setPhase(phase); }
+      for (iter = 0; iter < nit; iter++) {
+        serial { sendGhosts(); }
+        for (got = 0; got < 4; got++) {
+          when ghost[stepno](int step, int dir, int n, real_t g[n]) serial {
+            putGhost(dir, n, g);
+          }
+        }
+        serial { compute(); stepno++; }
+        if (lbNow()) {
+          serial { AtSync(); }
+          when resumeLB() serial { }
+        }
+      }
+      serial { finish(phase); }
+    };
+  };
+};

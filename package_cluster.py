@@ -37,6 +37,7 @@ INCLUDE_DIRS = [
     "docs",
     "data",          # real carbon-intensity trace (required at run time)
     "amrex_bench",   # AMReX heat baseline sources (D-077)
+    "charm_bench",   # Charm++ heat baseline sources (D-082)
 ]
 
 INCLUDE_FILES = [
@@ -64,6 +65,8 @@ INCLUDE_FILES = [
     "phase10_campaign.sh",
     "amrex_setup.sh",
     "amrex_campaign.sh",
+    "charm_setup.sh",
+    "charm_campaign.sh",
     "deploy_cluster.sh",
     "watch_cluster.sh",
     "package_cluster.py",
