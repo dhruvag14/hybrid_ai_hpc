@@ -602,7 +602,14 @@ mac("AmxOwnFPMin", f"{min(axratio('fast', p, 'slhlb-fp32', 'slhlb-fp64')[0] for 
 mac("AmxOwnFPMax", f"{max(axratio('fast', p, 'slhlb-fp32', 'slhlb-fp64')[0] for p in (4, 8, 16)):.2f}")
 
 # Charm++ comparison (D-082): uniform heat, Charm++ load balancers vs speed placement, paired by trial
-CH = [r for r in csv.DictReader((DATA / "charm" / "runs.csv").open()) if f(r["wall_time"]) and f(r["cell_updates"])]
+CH = [dict(r, src="charm") for r in csv.DictReader((DATA / "charm" / "runs.csv").open()) if f(r["wall_time"]) and f(r["cell_updates"])]
+# D-083: communication-aware balancers, a separate campaign with its own no-LB reference ("...-c" variants)
+CHC2 = [dict(r, src="charm_comm") for r in csv.DictReader((DATA / "charm_comm" / "runs.csv").open())
+        if f(r["wall_time"]) and f(r["cell_updates"])]
+for r in CHC2:
+    if r["variant"] in ("charm-fp64", "slhlb-speed"):
+        r["variant"] += "-c"
+CH += CHC2
 CHG = defaultdict(list)
 for r in CH:
     CHG[(int(r["mside"]), int(r["ppr"]))].append(r)
@@ -620,14 +627,17 @@ def chratio(c, var, ref="charm-fp64"):
 
 def chcounts(r):
     """blocks per PE at the end of a Charm++ run, from its log."""
-    log = DATA / "charm" / f"{r['variant']}_{r['ppr']}_{r['mside']}_{r['trial']}.log"
+    v = r["variant"][:-2] if r["variant"].endswith("-c") else r["variant"]
+    log = DATA / r["src"] / f"{v}_{r['ppr']}_{r['mside']}_{r['trial']}.log"
     for line in log.open(errors="replace"):
         if line.startswith("METRIC_PLACEMENT_COUNTS:"):
             return [int(x) for x in line.split()[1].split(",")]
     return []
 
 
+COMMV = ("charm-metis", "charm-recbip")
 CHV = [("charm-greedy0", "GreedyLB"), ("charm-greedy", "GreedyLB, rate-aware"), ("charm-refine", "RefineLB, rate-aware"),
+       ("charm-metis", "MetisLB, comm., rate-aware"), ("charm-recbip", "RecBipartLB, comm., rate-aware"),
        ("charm-fp32", "Charm++ FP32"), ("slhlb-fp64", "ours, FP64"), ("slhlb-speed", "ours, FP64, speed"),
        ("slhlb-full", "ours, full")]
 with (GEN / "fid_tab_charm.tex").open("w") as fh:
@@ -639,11 +649,18 @@ with (GEN / "fid_tab_charm.tex").open("w") as fh:
     for v, lab in CHV:
         cells = []
         for c in CHC:
-            x, sig = chratio(c, v)
+            x, sig = chratio(c, v, "charm-fp64-c" if v in COMMV else "charm-fp64")
             cells.append(f"{x:.2f}{'' if sig else '$^' + chr(92) + 'circ$'}")
         fh.write(lab + " & " + " & ".join(cells) + " \\\\\n")
     fh.write("\\bottomrule\n\\end{tabular}\n")
-chx = {(c, v): chratio(c, v)[0] for c in CHC for v, _ in CHV}
+chx = {(c, v): chratio(c, v, "charm-fp64-c" if v in COMMV else "charm-fp64")[0] for c in CHC for v, _ in CHV}
+mac("ChmCommMin", f"{min(chx[(c, v)] for c in CHC for v in COMMV):.2f}")
+mac("ChmCommMax", f"{max(chx[(c, v)] for c in CHC for v in COMMV):.2f}")
+cm = [chcounts(r) for r in CH if r["variant"] in COMMV]
+mac("ChmCommPEMin", str(min(min(x) for x in cm))); mac("ChmCommPEMax", str(max(max(x) for x in cm)))
+mac("ChmCommRuns", str(len(CHC2)))
+# repeatability: the no-LB reference of the two campaigns
+mac("ChmRepeatMax", f"{100 * max(abs(chratio(c, 'charm-fp64-c')[0] - 1) for c in CHC):.0f}")
 crng = lambda vs, cs: (min(chx[(c, v)] for c in cs for v in vs), max(chx[(c, v)] for c in cs for v in vs))
 P8, P16 = [c for c in CHC if c[1] == 8], [c for c in CHC if c[1] == 16]
 mac("ChmRuns", str(len(CH))); mac("ChmTrials", str(len({r["trial"] for r in CH})))

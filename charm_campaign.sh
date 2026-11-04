@@ -13,6 +13,10 @@
 #                  each PE's measured speed)
 #   charm-refine   Charm++, +balancer RefineLB, rate-aware
 #   charm-fp32     Charm++, compiled in FP32, no load balancing, no bound
+#   charm-metis    Charm++, +balancer MetisLB: graph partition of the measured
+#                  communication graph (+LBCommOn), rate-aware        [set comm]
+#   charm-recbip   Charm++, +balancer RecBipartLB: recursive bisection of the
+#                  communication graph (+LBCommOn), rate-aware        [set comm]
 #   slhlb-fp64     slhlb_sim, no AMR (--max-level 0), FP64, even placement
 #   slhlb-speed    slhlb_sim, FP64, speed placement
 #   slhlb-full     slhlb_sim, FP32 + speed placement + q16 halos
@@ -20,10 +24,12 @@
 # Usage (on the master, after ./charm_setup.sh; inside tmux):
 #   ./charm_campaign.sh fast           # normal network, ~30 min
 #   ./charm_campaign.sh slow           # after network_regime.sh slow
-# Optional 2nd / 3rd argument: trials (default 3), slhlb steps (default 300;
+#   ./charm_campaign.sh fast 3 300 comm   # D-083: communication-aware
+#        balancers (charm-fp64, charm-metis, charm-recbip, slhlb-speed), ~12 min
+# Optional 2nd / 3rd / 4th argument: trials (default 3), slhlb steps (default 300;
 # Charm++ runs 2x as many steps, since slhlb_sim does 2 substeps per step;
-# throughput is cell updates / wall time either way).
-# Output: charm_<regime>_results_<timestamp>.tar.gz (send it back).
+# throughput is cell updates / wall time either way), variant set (base or comm).
+# Output: charm_<regime>[_comm]_results_<timestamp>.tar.gz (send it back).
 # ==============================================================================
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,15 +39,24 @@ source "$SCRIPT_DIR/cluster_env.sh"
 REGIME=${1:-fast}
 NTRIAL=${2:-3}
 STEPS=${3:-300}
+SET=${4:-base}
 BC=128
 LBP=${LBP:-100}          # Charm++ AtSync period in (Charm++) steps
 SEEDS=(1001 1002 1003 1004 1005)
-OUT="$SCRIPT_DIR/results/charm_$REGIME"
+case $SET in
+    base) NAME="charm_$REGIME"; VARIANTS="charm-fp64 charm-greedy0 charm-greedy charm-refine charm-fp32 slhlb-fp64 slhlb-speed slhlb-full" ;;
+    comm) NAME="charm_${REGIME}_comm"; VARIANTS="charm-fp64 charm-metis charm-recbip slhlb-speed" ;;
+    *) echo "[!] unknown variant set '$SET' (base or comm)"; exit 1 ;;
+esac
+OUT="$SCRIPT_DIR/results/$NAME"
 BIN="$SCRIPT_DIR/charm_bench/bin"
 mkdir -p "$OUT"
 for f in "$BIN/charm_heat_fp64" "$BIN/charm_heat_fp32" scripts/slhlb_sim; do
     [ -x "$f" ] || { echo "[!] $f missing: run ./charm_setup.sh (and deploy) first"; exit 1; }
 done
+if [ "$SET" = comm ] && ! grep -aq RecBipartLB "$BIN/charm_heat_fp64"; then
+    echo "[!] $BIN/charm_heat_fp64 lacks MetisLB/RecBipartLB: deploy and re-run ./charm_setup.sh"; exit 1
+fi
 if ! grep -aq series-every scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-080: deploy and rebuild first"; exit 1
 fi
@@ -62,6 +77,8 @@ run() {   # run <variant> <ppr> <mside> <trial>
                 charm-greedy0) lbp=$LBP; lb=(+balancer GreedyLB) ;;
                 charm-greedy) lbp=$LBP; lb=(+balancer GreedyLB +LBTestPESpeed) ;;
                 charm-refine) lbp=$LBP; lb=(+balancer RefineLB +LBTestPESpeed) ;;
+                charm-metis)  lbp=$LBP; lb=(+balancer MetisLB +LBCommOn +LBTestPESpeed) ;;
+                charm-recbip) lbp=$LBP; lb=(+balancer RecBipartLB +LBCommOn +LBTestPESpeed) ;;
                 charm-fp32)   ex=charm_heat_fp32 ;;
             esac
             mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" "$BIN/$ex" \
@@ -83,11 +100,11 @@ run() {   # run <variant> <ppr> <mside> <trial>
     echo "$REGIME,$code,$V,$PPR,$T,$MS,$NCELL,$STEPS,${wt:-},${cu:-},$(metric1 METRIC_THROUGHPUT "$log"),$(metric1 METRIC_FIELD_MAX "$log"),$(metric1 METRIC_FIELD_SUM "$log"),$(metric1 METRIC_PLACEMENT "$log"),\"$(metric METRIC_PLACEMENT_MINMAX "$log")\",\"$(metric METRIC_ECORE_BLOCKS "$log")\",$(metric1 METRIC_NET_BANDWIDTH_MBPS "$log"),$(metric1 METRIC_NET_LATENCY_US "$log")" >> "$CSV"
 }
 
-echo "[*] Charm++ comparison, regime '$REGIME', $NTRIAL trials, $NUM_NODES nodes, LB period $LBP"
+echo "[*] Charm++ comparison ($SET), regime '$REGIME', $NTRIAL trials, $NUM_NODES nodes, LB period $LBP"
 for MS in 24 48; do
     for PPR in 8 16; do
         for t in $(seq 1 "$NTRIAL"); do
-            for V in charm-fp64 charm-greedy0 charm-greedy charm-refine charm-fp32 slhlb-fp64 slhlb-speed slhlb-full; do
+            for V in $VARIANTS; do
                 run "$V" "$PPR" "$MS" "$t"
             done
         done
@@ -110,5 +127,5 @@ for (reg, ms, ppr, v), th in sorted(g.items()):
     print(f"{reg:6} {ms:3d} {ppr:3d} {v:13} {len(th):2d} {mean(th) / 1e9:8.3f} {mean(th) / mean(b) if b else float('nan'):13.2f}x")
 EOF
 TS=$(date +%Y%m%d_%H%M%S)
-tar czf "charm_${REGIME}_results_$TS.tar.gz" -C "$SCRIPT_DIR/results" "charm_$REGIME"
-echo "[✓] Send back: $SCRIPT_DIR/charm_${REGIME}_results_$TS.tar.gz"
+tar czf "${NAME}_results_$TS.tar.gz" -C "$SCRIPT_DIR/results" "$NAME"
+echo "[✓] Send back: $SCRIPT_DIR/${NAME}_results_$TS.tar.gz"

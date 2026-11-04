@@ -577,7 +577,9 @@ reaches \AmxFullSlowFour$\times$ and \AmxFullSlowEight$\times$ AMReX FP64 at
 \caption{The uniform heat problem of Table~\ref{tab:amrex} in Charm++~8.1
 (one migratable chare per $128^2$ block), \ChmTrials{} trials: FP64
 throughput without load balancing, and throughput relative to it, paired by
-trial. Balancers run every 100 steps.}
+trial. Balancers run every 100 steps; ``comm.'' balancers partition the
+measured communication graph (separate campaign, its reference within
+\ChmRepeatMax\,\%).}
 \label{tab:charm}
 \centering\footnotesize\setlength{\tabcolsep}{3.5pt}
 \input{generated/fid_tab_charm.tex}
@@ -596,7 +598,10 @@ neighbouring blocks over the nodes, left up to \ChmGreedyEmptyMax{} PEs
 empty, and at 16 per node put only
 \ChmGreedyEcoreMin--\ChmGreedyEcoreMax\,\% of the blocks on E-cores. RefineLB
 moved no block, but its measurements and synchronisation cost
-\ChmRefineMin--\ChmRefineMax$\times$. With E-cores holding half the blocks
+\ChmRefineMin--\ChmRefineMax$\times$. MetisLB and RecBipartLB, which
+partition the measured communication graph and so keep neighbours together,
+did better than GreedyLB but still ran at \ChmCommMin--\ChmCommMax$\times$,
+leaving between \ChmCommPEMin{} and \ChmCommPEMax{} blocks on a PE. With E-cores holding half the blocks
 under the default map, Charm++ runs at \ChmFlatMin--\ChmFlatMax$\times$ its
 8-per-node throughput: they add no memory bandwidth. Our code loses more
 there (\ChmOwnFlatMin--\ChmOwnFlatMax$\times$), and speed placement recovers
@@ -717,8 +722,7 @@ holds but becomes uninformative, and the tolerance controller relies on a
 forecast of that growth. RAPL measures package energy, not the whole node.
 The slow network is emulated with traffic control, and phase two ran on the
 normal network only. The AMReX and Charm++ comparisons cover one uniform heat problem, with
-drivers we wrote; Charm++'s communication-aware balancers were not
-tried.
+drivers we wrote, and we tried five of Charm++'s balancers, not all.
 
 % ===================================================================
 \section{Conclusion}

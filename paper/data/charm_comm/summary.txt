@@ -1,0 +1,17 @@
+regime  ms ppr variant        n  Gcell/s  vs charm-fp64
+fast    24   8 charm-fp64     3    4.753          1.00x
+fast    24   8 charm-metis    3    1.486          0.31x
+fast    24   8 charm-recbip   3    1.332          0.28x
+fast    24   8 slhlb-speed    3    4.739          1.00x
+fast    24  16 charm-fp64     3    4.668          1.00x
+fast    24  16 charm-metis    3    0.821          0.18x
+fast    24  16 charm-recbip   3    0.864          0.19x
+fast    24  16 slhlb-speed    3    3.564          0.76x
+fast    48   8 charm-fp64     3    3.688          1.00x
+fast    48   8 charm-metis    3    1.501          0.41x
+fast    48   8 charm-recbip   3    1.674          0.45x
+fast    48   8 slhlb-speed    3    3.703          1.00x
+fast    48  16 charm-fp64     3    3.377          1.00x
+fast    48  16 charm-metis    3    1.337          0.40x
+fast    48  16 charm-recbip   3    1.525          0.45x
+fast    48  16 slhlb-speed    3    2.805          0.83x

@@ -1,0 +1,21 @@
+Charm++> Running on MPI library: Open MPI v4.1.2, package: Debian OpenMPI, ident: 4.1.2, repo rev: v4.1.2, Nov 24, 2021 (MPI standard: 3.1)
+Charm++> Level of thread support used: MPI_THREAD_SINGLE (desired: MPI_THREAD_SINGLE)
+Charm++> Running in non-SMP mode: 48 processes (PEs)
+Converse/Charm++ Commit ID: v8.1.0-0-g69c48ad
+Isomalloc> Synchronized global address space.
+Charm++> Running on 3 hosts (1 sockets x 16 cores x 1 PUs = 24-way SMP)
+Charm++> cpu topology info is gathered in 0.002 seconds.
+CharmLB> MetisLB created.
+METRIC_WALL_TIME: 17.262229
+METRIC_CELL_UPDATES: 22649241600
+METRIC_THROUGHPUT: 1.312069e+09 cells/sec
+METRIC_PRECISION: fp64
+METRIC_RANKS: 48
+METRIC_BOXES: 2304
+METRIC_FIELD_MAX: 1098.966071
+METRIC_FIELD_SUM: 1.227335001e+10
+METRIC_LB_PERIOD: 100
+METRIC_PLACEMENT_COUNTS: 44,40,36,51,41,56,39,49,42,24,39,38,56,52,49,57,40,63,36,50,51,30,31,36,20,43,33,31,52,48,55,66,59,53,61,55,58,60,59,51,66,63,50,54,48,49,61,59
+METRIC_PLACEMENT_MINMAX: 20 66
+METRIC_ECORE_BLOCKS: 1155 of 2304 on 24 E-core PEs
+[Partition 0][Node 0] End of program

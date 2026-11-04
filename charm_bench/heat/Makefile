@@ -10,11 +10,11 @@ heat.decl.h heat.def.h: heat.ci
 
 charm_heat_fp64: heat.C heat.decl.h
 	$(CHARMC) $(OPTS) -c heat.C -o heat_fp64.o
-	$(CHARMC) $(OPTS) -language charm++ -module CommonLBs heat_fp64.o -o $@
+	$(CHARMC) $(OPTS) -language charm++ -module CommonLBs -module MetisLB -module RecBipartLB heat_fp64.o -o $@
 
 charm_heat_fp32: heat.C heat.decl.h
 	$(CHARMC) $(OPTS) -DHEAT_FP32 -c heat.C -o heat_fp32.o
-	$(CHARMC) $(OPTS) -language charm++ -module CommonLBs heat_fp32.o -o $@
+	$(CHARMC) $(OPTS) -language charm++ -module CommonLBs -module MetisLB -module RecBipartLB heat_fp32.o -o $@
 
 clean:
 	rm -f *.o heat.decl.h heat.def.h charm_heat_fp64 charm_heat_fp32 charmrun

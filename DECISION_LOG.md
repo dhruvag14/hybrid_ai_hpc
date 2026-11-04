@@ -518,6 +518,57 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-083 · 2026-11-04 · Charm++ communication-aware balancers
+**Problem:** GreedyLB and RefineLB (D-082) ignore communication by design,
+so a reviewer can say we picked the wrong Charm++ balancers.
+
+**Decision:** test the two communication-aware balancers built in Charm++
+8.1.
+* MetisLB partitions the measured object communication graph with METIS.
+* RecBipartLB bisects that graph recursively.
+* Both need `+LBCommOn`, because Charm++ does not record communication by
+  default. Both run rate-aware (`+LBTestPESpeed`).
+* The baseline now links `-module MetisLB -module RecBipartLB`.
+* `charm_campaign.sh fast 3 300 comm` runs charm-fp64, charm-metis,
+  charm-recbip and slhlb-speed on 24² and 48² blocks, at 8 and 16 per
+  node: 48 runs, into `results/charm_fast_comm`.
+* `charm_setup.sh` must be re-run to rebuild the baseline; Charm++ itself
+  is kept.
+
+**WSL test** (12 ranks, 3072², 200 + 10 steps):
+* Both balancers run, move blocks (44–52 per PE) and leave the field
+  identical to AMReX.
+
+| run | time |
+|---|---|
+| no balancing | 1.11 s |
+| MetisLB | 1.26–1.37 s |
+| RecBipartLB | 1.25 s |
+| GreedyLB | 1.43–2.58 s |
+
+* Campaign dry run: the variant set, file names and CSV rows are right.
+  Launching needs the cluster.
+
+**Cluster result** (`charm_fast_comm_results_20261104_230235`, copied to
+`paper/data/charm_comm/`; 48 runs, none failed):
+* The no-LB reference repeats the D-082 campaign within 1 %; slhlb-speed
+  matches too.
+* **Both balancers slow the run down:**
+
+  | balancer | 24², 8 per node | 24², 16 per node | 48² |
+  |---|---|---|---|
+  | MetisLB | 0.31× | 0.18× | 0.40–0.41× |
+  | RecBipartLB | 0.28× | 0.19× | 0.45× |
+
+  That is better than GreedyLB (0.11–0.15×) but worse than RefineLB
+  (0.66–0.90×) and than no balancing.
+* They leave between 2 and 163 blocks on a PE, against 12–96 under the
+  default map. E-cores keep about half the blocks.
+* The field is identical to the runs without load balancing.
+* **Paper:** two rows added to `tab:charm`, plus one sentence in
+  `sec:charm`. The threats now say five of Charm++'s balancers were tried,
+  not all. Still 9 pages.
+
 ### D-082 · 2026-11-04 · Charm++ baseline: an established load balancer on P- and E-cores
 **Problem:**
 * The paper claims that moving work does not pay on these nodes, and that
