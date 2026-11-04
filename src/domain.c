@@ -72,6 +72,10 @@ static int cmp_key(const void *a, const void *b) {
 }
 
 int domain_create_blocks(Domain *d, Block *blocks, int max_blocks) {
+    return domain_create_blocks_w(d, blocks, max_blocks, NULL);
+}
+
+int domain_create_blocks_w(Domain *d, Block *blocks, int max_blocks, const double *weight) {
     KeyId *order = malloc((size_t)d->nb * sizeof(KeyId));
     if (!order) return -1;
     int P = pow2_at_least(d->M);
@@ -80,9 +84,26 @@ int domain_create_blocks(Domain *d, Block *blocks, int max_blocks) {
         order[id].key = xy2h(P, id % d->M, id / d->M);
     }
     qsort(order, (size_t)d->nb, sizeof(KeyId), cmp_key);
-    /* Contiguous Hilbert chunks: rank r owns positions [r*nb/size, (r+1)*nb/size). */
+    /* Contiguous Hilbert chunks: rank r owns positions [r*nb/size, (r+1)*nb/size),
+       or with weights [nb W_r, nb W_{r+1}), W_r = sum of the weights before r
+       over their total, rounded, at least one block per rank (D-067). */
     int lo = (int)((long)d->rank * d->nb / d->size);
     int hi = (int)((long)(d->rank + 1) * d->nb / d->size);
+    if (weight) {
+        double tot = 0.0, acc = 0.0;
+        for (int r = 0; r < d->size; r++) tot += weight[r] > 0.0 ? weight[r] : 0.0;
+        int prev = 0;
+        for (int r = 0; r < d->size && tot > 0.0; r++) {
+            acc += weight[r] > 0.0 ? weight[r] : 0.0;
+            int cut = (int)floor(acc / tot * d->nb + 0.5);
+            int minc = prev + 1, maxc = d->nb - (d->size - 1 - r);   /* >= 1 block each */
+            if (cut < minc) cut = minc;
+            if (cut > maxc) cut = maxc;
+            if (r == d->size - 1) cut = d->nb;
+            if (r == d->rank) { lo = prev; hi = cut; }
+            prev = cut;
+        }
+    }
     int k = 0;
     for (int p = lo; p < hi; p++) {
         if (k >= max_blocks) { free(order); return -2; }
@@ -190,6 +211,7 @@ int block_set_fp32(Block *b, int on) {
     b->f32 = malloc(cnt * sizeof(float));
     if (!b->f32) return -1;
     for (size_t q = 0; q < cnt; q++) b->f32[q] = (float)b->f[q];
+    b->bound_pending += 1.0;                 /* one rounding of every value (D-065) */
     return 0;
 }
 
@@ -298,6 +320,105 @@ void domain_apply_bc(const Domain *d, Block *b, int nfx) {
 int g_halo_aggregate = 1;
 long g_halo_messages = 0;               /* halo messages sent by this rank */
 
+/* ----------------------------------------------- halo compression (D-068) */
+int g_halo_compress = HALO_RAW;
+const int *g_halo_node = NULL;
+int g_halo_all = 0;
+int g_halo_nosnap = 0;
+double g_halo_comp_errmax = 0.0, g_halo_raw_bytes = 0.0;
+
+/* Values whose decoded magnitude is below HALO_SNAP_* go out as exact zeros
+   (D-068): otherwise q16 turns runs of exact zeros next to one tiny value
+   into denormals (lo + 65535 step), which spread into the zero regions and
+   slow every kernel touching them (+75 % kernel time on an E-core rank,
+   Navier, cluster). Added error <= the threshold, far below the bound. */
+#define HALO_SNAP_Q16  1e-280
+#define HALO_SNAP_FP32 1e-30
+static double q16_value(double lo, double step, double c) {
+    double y = lo + c * step;
+    return (!g_halo_nosnap && fabs(y) < HALO_SNAP_Q16) ? 0.0 : y;
+}
+
+static int halo_mode(const Domain *d, int peer) {
+    if (g_halo_compress == HALO_RAW || !g_halo_node) return HALO_RAW;
+    return (g_halo_all || g_halo_node[peer] != g_halo_node[d->rank]) ? g_halo_compress : HALO_RAW;
+}
+/* Bytes of one message of `nfield` (segment, field) runs, `total` values. */
+static size_t halo_bytes(int mode, int nfield, int total) {
+    if (mode == HALO_FP32) return (size_t)total * sizeof(float);
+    if (mode == HALO_Q16) return (size_t)nfield * 2 * sizeof(double) + (size_t)total * sizeof(unsigned short);
+    return (size_t)total * sizeof(double);
+}
+/* Encode the runs (each `lens[k]` values starting at v + offs[k]) into out. */
+static void halo_encode(int mode, const double *v, int total, const int *lens, int nrun, unsigned char *out) {
+    if (mode == HALO_FP32) {
+        float *o = (float *)out;
+        for (int q = 0; q < total; q++) {
+            o[q] = (!g_halo_nosnap && fabs(v[q]) < HALO_SNAP_FP32) ? 0.0f : (float)v[q];
+            double e = fabs((double)o[q] - v[q]);
+            if (e > g_halo_comp_errmax) g_halo_comp_errmax = e;
+        }
+        return;
+    }
+    unsigned char *p = out;
+    const double *x = v;
+    for (int k = 0; k < nrun; k++) {
+        int n = lens[k];
+        double lo = x[0], hi = x[0];
+        for (int q = 1; q < n; q++) { if (x[q] < lo) lo = x[q]; if (x[q] > hi) hi = x[q]; }
+        memcpy(p, &lo, sizeof lo); memcpy(p + sizeof lo, &hi, sizeof hi);
+        p += 2 * sizeof(double);
+        double step = (hi > lo) ? (hi - lo) / 65535.0 : 0.0;
+        unsigned short *o = (unsigned short *)p;
+        for (int q = 0; q < n; q++) {
+            double c = step > 0.0 ? floor((x[q] - lo) / step + 0.5) : 0.0;
+            if (c < 0.0) c = 0.0;
+            if (c > 65535.0) c = 65535.0;
+            o[q] = (unsigned short)c;
+            double e = fabs(q16_value(lo, step, c) - x[q]);
+            if (e > g_halo_comp_errmax) g_halo_comp_errmax = e;
+        }
+        p += (size_t)n * sizeof(unsigned short);
+        x += n;
+    }
+}
+/* runerr[k] (may be NULL): an upper bound on |decoded - sent| for every
+   value of run k, from what the receiver sees (D-073). FP32: one rounding,
+   |x| <= |f| (1 + u32); q16: half a step, plus the rounding of lo + c step,
+   plus the zero snap. */
+static void halo_decode(int mode, const unsigned char *in, int total, const int *lens, int nrun, double *v,
+                        double *runerr) {
+    const double u32 = 5.9604644775390625e-8, u64 = 1.1102230246251565e-16;
+    if (mode == HALO_FP32) {
+        const float *f = (const float *)in;
+        for (int q = 0; q < total; q++) v[q] = f[q];
+        if (runerr) {
+            const double *x = v;
+            for (int k = 0; k < nrun; k++) {
+                double mx = 0.0;
+                for (int q = 0; q < lens[k]; q++) if (fabs(x[q]) > mx) mx = fabs(x[q]);
+                runerr[k] = u32 * (1.0 + 1e-6) * mx + (g_halo_nosnap ? 1.5e-45 : HALO_SNAP_FP32);
+                x += lens[k];
+            }
+        }
+        return;
+    }
+    const unsigned char *p = in;
+    double *x = v;
+    for (int k = 0; k < nrun; k++) {
+        int n = lens[k];
+        double lo, hi;
+        memcpy(&lo, p, sizeof lo); memcpy(&hi, p + sizeof lo, sizeof hi);
+        p += 2 * sizeof(double);
+        double step = (hi > lo) ? (hi - lo) / 65535.0 : 0.0;
+        const unsigned short *c = (const unsigned short *)p;
+        for (int q = 0; q < n; q++) x[q] = q16_value(lo, step, (double)c[q]);
+        if (runerr) runerr[k] = 0.5 * step + 4.0 * u64 * (fabs(lo) + fabs(hi)) + (g_halo_nosnap ? 0.0 : HALO_SNAP_Q16);
+        p += (size_t)n * sizeof(unsigned short);
+        x += n;
+    }
+}
+
 typedef struct { int peer, key, li, face, len; } Seg;
 
 static int cmp_seg(const void *a, const void *b) {
@@ -336,6 +457,11 @@ double domain_exchange_begin(Domain *d, Block *blocks, int max_blocks, int nfx, 
     hx->seg_len = malloc((size_t)(nr + 1) * sizeof(int));
     hx->seg_dst = malloc((size_t)(nr + 1) * sizeof(double *));
     hx->nseg = nr;
+    hx->raw = calloc((size_t)(2 * cap + 2), sizeof(unsigned char *));
+    hx->rq_a = malloc((size_t)(nr + 1) * sizeof(int));
+    hx->rq_z = malloc((size_t)(nr + 1) * sizeof(int));
+    hx->rq_dst = malloc((size_t)(nr + 1) * sizeof(double *));
+    hx->nrq = 0;
     const int tag_base = stage * 8192;
 
     /* Receives: one per peer (aggregated) or one per face. */
@@ -345,7 +471,16 @@ double domain_exchange_begin(Domain *d, Block *blocks, int max_blocks, int nfx, 
         else total = rcv[z++].len;
         double *r = malloc((size_t)total * sizeof(double));
         int tag = g_halo_aggregate ? tag_base : tag_base + 1 + rcv[a].key;
-        MPI_Irecv(r, total, MPI_DOUBLE, rcv[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+        int mode = halo_mode(d, rcv[a].peer);
+        if (mode == HALO_RAW) {
+            MPI_Irecv(r, total, MPI_DOUBLE, rcv[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+        } else {                                       /* compressed (D-068) */
+            size_t nbytes = halo_bytes(mode, (z - a) * nfx, total);
+            unsigned char *raw = malloc(nbytes);
+            MPI_Irecv(raw, (int)nbytes, MPI_BYTE, rcv[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+            hx->raw[hx->nreq] = raw;
+            hx->rq_a[hx->nrq] = a; hx->rq_z[hx->nrq] = z; hx->rq_dst[hx->nrq] = r; hx->nrq++;
+        }
         hx->buf[hx->nreq++] = r;
         int off = 0;
         for (int q = a; q < z; q++) {
@@ -367,10 +502,26 @@ double domain_exchange_begin(Domain *d, Block *blocks, int max_blocks, int nfx, 
             off += snd[q].len;
         }
         int tag = g_halo_aggregate ? tag_base : tag_base + 1 + snd[a].key;
-        MPI_Isend(s, total, MPI_DOUBLE, snd[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+        int mode = halo_mode(d, snd[a].peer);
+        if (mode == HALO_RAW) {
+            MPI_Isend(s, total, MPI_DOUBLE, snd[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+            sent += (double)total * sizeof(double);
+        } else {                                       /* compressed (D-068) */
+            int nrun = (z - a) * nfx;
+            int *lens = malloc((size_t)nrun * sizeof(int));
+            for (int q = a, k = 0; q < z; q++)
+                for (int f = 0; f < nfx; f++) lens[k++] = snd[q].len / nfx;
+            size_t nbytes = halo_bytes(mode, nrun, total);
+            unsigned char *raw = malloc(nbytes);
+            halo_encode(mode, s, total, lens, nrun, raw);
+            free(lens);
+            MPI_Isend(raw, (int)nbytes, MPI_BYTE, snd[a].peer, tag, MPI_COMM_WORLD, &hx->req[hx->nreq]);
+            hx->raw[hx->nreq] = raw;
+            sent += (double)nbytes;
+            g_halo_raw_bytes += (double)total * sizeof(double);
+        }
         g_halo_messages++;
         hx->buf[hx->nreq++] = s;
-        sent += (double)total * sizeof(double);
         a = z;
     }
     free(snd); free(rcv);
@@ -402,13 +553,36 @@ void domain_exchange_progress(HaloExchange *hx) {
 
 void domain_exchange_end(Domain *d, Block *blocks, int max_blocks, HaloExchange *hx) {
     MPI_Waitall(hx->nreq, hx->req, MPI_STATUSES_IGNORE);
+    for (int m = 0; m < hx->nrq; m++) {               /* compressed receives (D-068) */
+        int a = hx->rq_a[m], z = hx->rq_z[m], nrun = (z - a) * hx->nfx, total = 0;
+        int *lens = malloc((size_t)nrun * sizeof(int));
+        for (int q = a, k = 0; q < z; q++) {
+            total += hx->seg_len[q];
+            for (int f = 0; f < hx->nfx; f++) lens[k++] = hx->seg_len[q] / hx->nfx;
+        }
+        const unsigned char *raw = NULL;
+        for (int q = 0; q < hx->nreq; q++) if (hx->buf[q] == hx->rq_dst[m]) { raw = hx->raw[q]; break; }
+        int mode = g_halo_compress;
+        double *re = malloc((size_t)(nrun + 1) * sizeof(double));
+        if (raw) {
+            halo_decode(mode, raw, total, lens, nrun, hx->rq_dst[m], re);
+            for (int q = a, k = 0; q < z; q++)                    /* run k -> segment q's block */
+                for (int f = 0; f < hx->nfx; f++, k++) {
+                    Block *gb = &blocks[hx->seg_li[q]];
+                    if (re[k] > gb->ghost_err) gb->ghost_err = re[k];
+                }
+        }
+        free(re);
+        free(lens);
+    }
     for (int q = 0; q < hx->nseg; q++) {
         Block *b = &blocks[hx->seg_li[q]];
         for (int k = 0; k < hx->nfx; k++) set_ghost(b, hx->seg_face[q], k, hx->seg_dst[q] + (size_t)k * b->n);
     }
     for (int i = 0; i < max_blocks; i++) if (blocks[i].active) domain_apply_bc(d, &blocks[i], hx->nfx);
-    for (int q = 0; q < hx->nreq; q++) free(hx->buf[q]);
+    for (int q = 0; q < hx->nreq; q++) { free(hx->buf[q]); free(hx->raw[q]); }
     free(hx->req); free(hx->buf); free(hx->seg_li); free(hx->seg_face); free(hx->seg_len); free(hx->seg_dst);
+    free(hx->raw); free(hx->rq_a); free(hx->rq_z); free(hx->rq_dst);
     memset(hx, 0, sizeof(*hx));
 }
 

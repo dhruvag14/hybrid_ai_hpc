@@ -54,6 +54,33 @@ tmux new -s slhlb
 ./network_regime.sh fast           # ... and remove it again
 ```
 Results land in `cluster_results_<timestamp>.tar.gz` on the master.
+
+### Updating the cluster over the network (after the first install)
+
+Once every node has run `cluster_node_setup.sh` and the master has
+passwordless SSH to the workers (`setup_cluster_ssh.sh`), a new version goes
+to all nodes with one command from the **Windows dev machine** (PowerShell,
+in `slhlb`; uses Windows' built-in OpenSSH client):
+```powershell
+.\push_to_cluster.ps1 -Master <master's current address>   # first time
+.\push_to_cluster.ps1                                        # later: same master
+.\push_to_cluster.ps1 -Setup     # new system packages / ONNX: setup on every node (sudo)
+```
+It builds the package, copies it to the master and runs `deploy_cluster.sh`
+there, which copies it to the workers, unpacks it over each node's `slhlb`
+folder (`results/` stays), rebuilds on all nodes at once and checks that all
+built the same sources. The address is the one the laptop reaches the master
+by (`hostname -I` on the master); it is remembered in `.cluster_master`.
+If the laptop cannot reach the master, copy the package to the master any way
+you like and run on the master:
+```bash
+./deploy_cluster.sh ~/slhlb_cluster_package.tar.gz
+```
+To avoid typing the master's password on every push, copy the laptop's SSH
+key to the master once (PowerShell; `ssh-keygen` first if you have no key):
+```powershell
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<master> "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+```
 `run_cluster_suite.sh` and `test_cluster_network.sh` also save everything
 they print, errors included, to `results/logs/` (one file per run), so a
 failure can be shared as a single file.
@@ -125,7 +152,7 @@ Simulator flags:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--balancer` | `proposed` | `proposed`, `baseline`, `diffusion`, `greedy`, `zoltan`, `hybrid-ai` |
-| `--workload` | `heat` | `heat` or `navier` (lid-driven cavity, Re = 100) |
+| `--workload` | `heat` | `heat`, `navier` (lid-driven cavity, Re = 100) or `advdiff` (advection–diffusion, first-order upwind, D-072) |
 | `--steps N`, `--seed N` | 40, clock | run length; RNG seed (drivers pass 1000+trial; also selects the start of the carbon trace) |
 | `--blocks-per-side M` | ⌈√(3·ranks)⌉ | block grid M×M (≈ 3 blocks per rank) |
 | `--block-cells n` | 128 | cells per block side at level 0 |
@@ -141,11 +168,17 @@ Simulator flags:
 | `--noise-gate K` | 2 | proposed moves a block only if the saving exceeds K standard deviations of the measured load difference (D-049); 0 = off |
 | `--error-budget B` | 0.01 | accumulated measured error a block may spend while coarse, then it returns to full resolution for good (D-046); 0 = off |
 | `--plan-model M` | blocks | how SL-HLB values a migration plan: `blocks` (the real block, destination core speed, off-node halo change, shared node links; D-061) or `legacy` (average block, before D-061) |
-| `--approx-kind K` | coarse | what the approximation action does: `coarse` (one level coarser), `fp32` (same cells in single precision, D-060) or `auto` (per block the knob with the most saving per unit error, D-062) |
+| `--halo-compress H` | off | halo messages between nodes as `fp32` (½ the bytes) or `q16` (16-bit steps per face, ~¼), error-bounded and included in the heat bound (D-068) |
+| `--placement P` | even | initial blocks per rank: `even`, or `speed` (proportional to each rank's measured kernel speed at start-up; P + E cores, D-067) |
+| `--carbon-fidelity C,M,D` | off | fidelity of the whole domain per carbon band (clean, mid, dirty), each `fp64`, `fp32` or `coarse` (D-066) |
+| `--bound` / `--bound-limit L` | off | track the guaranteed max-norm error bound of FP32 blocks (heat and advdiff: monotone schemes, D-065, D-073); with a limit, FP32 stops once the bound reaches L/2 |
+| `--tolerance E` / `--tolerance-headroom H` | off / 1 | certified operation (D-074): starts in FP64 and allows FP32 while the projected end bound stays below E × M0 (refinement amplification forecast from the run); reports whether E was met |
+| env `SLHLB_BOUND_TRACE=1` | off | diagnostics: per-step bound and tolerance projection (`BOUND_TRACE`, `TOL_TRACE` lines) |
+| `--approx-kind K` | fp32 | what the approximation action does: `coarse` (one level coarser), `fp32` (same cells in single precision, D-060) or `auto` (one error budget over both knobs; which knob is chosen by measured step time in 8-step epochs, D-062–D-064) |
 | `--ablation X` | none | proposed with one component off: `migonly`, `apxonly`, `noguard`, `nocarbon` (D-045) |
 | `--ref-out F` / `--ref-in F` | – | write / compare final fields for end-to-end accuracy (D-044) |
 | `--carbon-trace F` | `data/carbon_trace_uk.csv` | real intensity trace (required; the run aborts without it) |
-| `--validate ghia\|heat` | — | validation mode (see docs/VALIDATION.md) |
+| `--validate ghia\|heat\|advdiff` | — | validation mode (see docs/VALIDATION.md); `advdiff` = advected, diffused Gaussian, first-order upwind (D-072) |
 
 Metrics (`METRIC_*`, parsed by the drivers) are all measured: wall/compute/
 communication time, halo and migration bytes, cell updates, migrations,
@@ -166,6 +199,8 @@ slhlb/
 ├── run_cluster_suite.sh     # validation + 6 experiment phases + archive
 ├── watch_cluster.sh         # live monitor (read-only)
 ├── package_cluster.py       # builds slhlb_cluster_package.tar.gz (LF, +x)
+├── push_to_cluster.ps1      # Windows: package -> master -> deploy_cluster.sh
+├── deploy_cluster.sh        # master: package to all nodes, rebuild, check
 ├── Makefile
 ├── src/                     # simulator: domain (blocks, halo exchange), solvers,
 │                            #   energy/carbon, balancers, Zoltan, RL engine (ONNX)

@@ -6,6 +6,215 @@ verified, what is still open. Decision rationale lives in DECISION_LOG.md
 
 ---
 
+## Session 46 · 2026-11-04 · Extensions: advdiff, general bound, certified operation (D-072–D-075)
+
+**Goal (author):** sharpen the novelty and add scale without more machines.
+**Done:**
+* `--workload advdiff`, validated to first order (D-072).
+* Bound table generalised to monotone schemes; heat γ 1 + 35r; per-face
+  received q16 error, 12× tighter (D-073).
+* `--tolerance ε` with late spending of the error budget (D-074).
+* `phase9_campaign.sh` and `scripts/phase9_tables.py` (D-075).
+
+All tested in WSL:
+* heat and Navier unchanged bit for bit;
+* bound valid and holds in every run;
+* campaign dry run.
+
+**Then:**
+* Cluster runs of phase 9 (x1–x4, val), then x3b without q16 (D-076).
+* Paper revised from the data (7 pages).
+
+**Not done:**
+* Bibliography entries marked VERIFY.
+* Venue.
+* Acknowledgements.
+
+---
+
+## Session 45 · 2026-11-04 · Phase 8: paper draft (D-071)
+
+**Goal (author):** start phase 8, the paper.
+**Done:**
+* Copied the phase 0 benchmark and the anomaly evidence into
+  `paper/data/`.
+* `scripts/make_fidelity_figures.py`: 4 figures, 3 tables, about 70
+  number macros, paired statistics as in `phase7_tables.py`.
+* `paper/fidelity_paper.tex`, a full draft (5 pages), compiled and checked
+  page by page: facts against the code, figure legend and axis fixed,
+  table widths fixed.
+
+**Update:** venue IEEE conference, 6 pages. Added the system figure, the
+detailed proof step, the overheads table, and a "Which Knob When" section;
+exactly 6 pages.
+
+**Not done:**
+* Reference verification (entries marked VERIFY).
+* Authors, acknowledgements.
+
+---
+
+## Session 44 · 2026-11-04 · Phase 7 campaign (D-070)
+
+**Goal (author):** plan and build the phase 7 campaigns.
+**Done:** `phase7_campaign.sh` (E1–E4, validation; per regime, appendable),
+`scripts/phase7_tables.py` (paired statistics, CSV + LaTeX tables),
+`METRIC_CALIBRATION_S`; D-070.
+**Verified (WSL):** dry run of all experiments with 2 seeds and 20 steps.
+**Cluster:** 394 runs, none failed. Full system 1.33–1.88× faster, 0.51–0.68×
+energy at 2–5e-6, in every setting; diffusion collapses on the slow
+network; bound 30/30; carbon −38–44 % (FP32), −29 % (elastic); strong scaling
+16 vs 8 per node no gain on the 12 × 12 domain. Data and tables in
+`paper/data/phase7/`.
+
+---
+
+## Session 43 · 2026-11-04 · Anomaly: denormals (D-069)
+
+**Goal (author):** debug the q16 + FP64 Navier 16/node slowdown first.
+**Done:** diagnosis switches (`SLHLB_FTZ`, `SLHLB_HALO_NOSNAP`,
+`SLHLB_DENORM_SAMPLE` with per-block table), `anomaly_check.sh`; after the
+cluster run: FTZ + DAZ default, FTZ term in the heat bound; D-069.
+**Result:** denormals are the cause (q16 + FTZ 3.98 s = off + FTZ 4.00 s vs q16
+5.86 s); E-core rank 29 311 → 70 ns/cell with FTZ; FTZ −24 % kernel time for
+FP64 Navier; snap irrelevant.
+**Verified (WSL):** heat error and bound unchanged with FTZ; validations
+unchanged.
+
+---
+
+## Session 42 · 2026-11-04 · Phase 6: halo compression (D-068)
+
+**Goal (author):** do phase 6 before the campaigns.
+**Done:** `--halo-compress fp32|q16` for messages between nodes (encode,
+byte receive, decode), compressed-ghost term in the heat bound, metrics,
+`SLHLB_HALO_ALL` test hook, `phase6_check.sh` (per regime),
+`scripts/phase6_summary.py`; D-068, README.
+**Verified (WSL, all messages compressed):** bytes ½ / ¼; heat end-to-end
+9.3e-10 / 1.9e-6, bound valid and holding.
+**Not verified:** cluster (time in fast and slow regime).
+**Cluster:** slow regime best + q16 1.31–2.23× (FP32 blocks alone 1.00–1.22×
+there); fast regime compression ~1.00×; bound 60/60. Open: q16 + FP64 Navier
+16/node 0.62× (two E-core ranks 2× slower per cell, same work; cause unknown;
+zero snap and denormal metric added).
+
+---
+
+## Session 41 · 2026-11-04 · Phase 5: speed placement (D-067)
+
+**Goal (author):** start phase 5.
+**Done:** start-up kernel calibration on every rank (concurrent, contention
+included); speed-weighted Hilbert partition `domain_create_blocks_w`;
+`--placement speed`; `phase5_check.sh`, `scripts/phase5_summary.py`; D-067,
+README.
+**Verified (WSL, emulated slow ranks):** weights find the slow ranks; heat
+1.00 → 0.58 s and Navier 3.45 → 2.18 s without balancing.
+**Cluster:** weak-scaling throughput: Navier 16/node speed 1.35× (even 1.14×),
+speed + FP32 2.31× of 8/node FP64 at −61 % energy per cell; heat 16/node
+still below 8/node; 8/node speed −7–9 % → fallback to even when slowest ≥
+0.5× fastest; summary on throughput.
+
+---
+
+## Session 40 · 2026-11-04 · Phase 4: carbon-elastic fidelity (D-066)
+
+**Goal (author):** start phase 4.
+**Done:** `--carbon-fidelity` (global knob per carbon band, applied at each
+step start), per-band energy metrics, table re-sync after size changes,
+`phase4_check.sh`, `scripts/phase4_summary.py` (paired ratios to fp64 per
+seed); D-066, README.
+**Verified (WSL):** all 6 policies run; heat bound valid for fp64/fp32 mixes;
+fp64-clean/fp32-otherwise 0.91 s vs fp64 1.13 s at 4.9e-7; static coarse is a
+lower-resolution run (AMR frozen; error 4.5e-2 heat, 0.40 Navier).
+**Cluster:** FP32 always −33–46 % carbon at 1–4e-6; fp64-clean/fp32-otherwise
+−22–29 %, carbon saving > energy saving in 11/12 cases; bound valid 100 %;
+coarse mixes dominated. Logged in D-066.
+
+---
+
+## Session 39 · 2026-11-02 · Phase 3: error bound (D-065)
+
+**Goal (author):** FP32 as default knob, start phase 3.
+**Done:** default `--approx-kind fp32`; `--bound` online max-norm bound for
+heat (convex FTCS, FP32 rounding (1 + 34r) u M per substep, edge-cell
+spreading, refinement 1.5x + 0.5x neighbour, conversions); per-block 5x5
+window max; AMR hash; `--bound-limit` guard; `phase3_check.sh`,
+`scripts/phase3_summary.py`; D-065, README.
+**Verified (WSL):** bound valid and holding in every heat run; about 3,000×
+above the measured error (rounding worst case and refinement); AMR hash
+matches the reference; the guard trips, but refinements still scale the bound.
+**Cluster:** heat bound valid and holding 24/24, AMR match 48/48; bound 51–312×
+above measured (3e-6); guard trips at step 33–55 and lowers error 3–7×;
+`--bound` costs 3–16 % (extra max pass). Navier measured ≤ 3.8e-7.
+**Overhead cut:** block max from the AMR indicator sweep, bound table on the
+block-table Allreduce; WSL overhead within noise, bound unchanged and holding.
+**Cluster rerun (2026-11-04, deployed over Tailscale):** bound valid and holding
+24/24 (heat); overhead now +3.4 % / +1.6 % heat, +6.5 % / +5.9 % Navier
+(scalar 3-field max loop; leave `--bound` off for Navier).
+
+---
+
+## Session 38 · 2026-11-02 · Knob epochs (D-064)
+
+**Goal (author):** measure step time to choose the knob.
+**Done:** knob epochs of 8 steps scored by rank 0's step time per equivalent
+cell; alternate 4 epochs then best with a re-check every 3rd; block
+conversion at epoch changes; knob-aware item choice; metrics; D-064, README.
+**Verified (WSL):** epochs, scores and conversions work; heat picks FP32 (as
+the laptop's wall times say); Navier within noise; one budget-1e-4 run ended
+at 4.5e-3 end-to-end (per-block budget is not an end-to-end bound).
+**Not verified:** cluster (`phase2_check.sh 4 120`).
+**Cluster (120 steps):** heat picks coarse, Navier mostly FP32 (wrong at
+budget 1e-2, 8/node), but auto is slower than the chosen knob alone (148
+conversions per heat run); FP32 alone is the robust knob. Logged in D-064.
+
+---
+
+## Session 37 · 2026-11-02 · Phase 2 run 3 (D-063)
+
+**Goal (author):** analyse `phase2_results_20261102_120036.tar.gz`.
+**Result:** auto still not faster than the best single knob (heat forced 1.22×
+/ 1.31× vs coarse 1.55× / 1.61×; Navier forced 1.24× vs FP32 1.37× at 8/node);
+Navier error follows the budget; measured block ratios disagree with wall time
+(Navier FP32 measures ≥ 1.0 while fastest). Logged in D-063.
+**Open:** step-time-based knob comparison, or FP32 default and phase 3.
+
+---
+
+## Session 36 · 2026-11-02 · Network deploy
+
+**Goal (author):** update the package on master and workers over the network
+instead of copying it by hand each time.
+**Done:** `deploy_cluster.sh` (master: unpack, scp + unpack on every worker at
+the same path, `make all` on all nodes in parallel or `--setup`, source
+fingerprint check; unpacks with fresh file times so make always rebuilds; runs
+from a temp copy because it replaces itself); `push_to_cluster.ps1` (Windows:
+package, scp to the master, bootstrap-unpack `deploy_cluster.sh`, run it;
+remembers the master address); package entry; README section; `.gitignore`.
+**Verified (WSL):** master path end to end (unpack, build, fingerprint, forced
+rebuild on redeploy, temp copy removed, errors for non-master / bad package);
+worker path with local ssh/scp stand-ins (copy, unpack, build, fingerprint);
+PowerShell script parses.
+**Not verified:** real SSH between the nodes and from the laptop to the master.
+
+---
+
+## Session 35 · 2026-11-02 · Auto inputs measured (D-063)
+
+**Goal (author):** add measured cost ratios and the coarse probe.
+**Done:** per-kind effective ratios from (kernel + shadow) / full cost;
+coarse probe in FP32 shadow steps, per-block `err_probe`; allocator uses
+both; metrics EFF_RATIO_*, COARSE_PROBES; DECISION_LOG D-063.
+**Verified (WSL):** probes run; Navier error follows the budget
+(4.4e-4 → 2.2e-4 → 1.1e-4); ratios noisy, miss halo/resize costs.
+**Cluster:** auto still not faster than the best single knob; budget sweep now
+works for Navier. Cause: upgraded blocks lose FP32 after their budget, AMR
+indicator missing from the saving. **Fix 2:** FP32 reserve and demotion to
+FP32; AMR time per block in the ratios.
+**Not verified:** fix 2 on the cluster.
+
+---
+
 ## Session 34 · 2026-11-02 · Phase 2: unified budget (D-062)
 
 **Goal (author):** move on to phase 2 (engine fix parked, kept in memory).
@@ -14,7 +223,10 @@ coarse with effective ratios incl. shadow cost and measured per-kind errors);
 per-kind metrics; `phase2_check.sh` with an error-budget sweep; summary order.
 **Verified (WSL):** full engine with auto = FP32 choice (error ~1e-9–1e-8);
 forced ablation spends the budget between FP32 and coarse.
-**Not verified:** cluster.
+**Cluster:** full engine auto = FP32 accuracy, not faster; forced heat auto
+1.22×/1.35× vs FP32 1.20×/1.33× vs coarse 1.55×/1.63×; forced Navier auto worse
+than FP32 (1.25× / 1.5e-2); budgets 1e-3/1e-4 never try coarse (prior).
+**Next (proposed):** measured per-kind cost ratios; coarse probe on FP32 blocks.
 
 ---
 

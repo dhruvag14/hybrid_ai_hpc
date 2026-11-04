@@ -26,4 +26,5 @@ paper/*.aux
 paper/*.out
 paper/*.synctex.gz
 publish_to_github.sh
+.cluster_master
 scripts/bench_precision

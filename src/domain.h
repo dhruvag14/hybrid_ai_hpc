@@ -18,7 +18,7 @@
 #define MAX_LOCAL_BLOCKS 96
 #define MAX_FIELDS       3
 
-enum Workload { WORKLOAD_HEAT, WORKLOAD_NAVIER };
+enum Workload { WORKLOAD_HEAT, WORKLOAD_NAVIER, WORKLOAD_ADVDIFF };   /* ADVDIFF: D-072 */
 /* Approximation kinds (D-060): one level coarser, or the same cells in FP32. */
 enum ApproxKind { APPROX_COARSE = 0, APPROX_FP32 = 1 };
 
@@ -43,6 +43,20 @@ typedef struct {
     double *fine0;            /* fine data saved when approximated (D-038) */
     int    fine0_n;
     float  *f32;              /* FP32 working copy (approx_kind FP32)   */
+    double cost_full;         /* FP64 full-resolution cost when approximated (D-063) */
+    double shadow_t;          /* shadow + probe time of this block this step         */
+    double err_probe;         /* measured coarse error of an FP32 block, < 0: none   */
+    double amr_t, amr_ema;    /* AMR indicator time of this block (last step, EMA)    */
+    double bound_pending;     /* FP32 roundings of the data this step, in u32 x M (D-065) */
+    int    solve_fp32;        /* computed in FP32 in this step's solve (D-065)        */
+    int    solve_n;           /* cells per side in this step's solve (D-065)          */
+    double bound_m;           /* max |field| of the block at the step start (D-065)   */
+    double bound_m_next;      /* max |field| seen by the AMR pass, for the next step  */
+    int    bound_m_ok;        /* bound_m_next valid (unset: event, coarse, new block) */
+    double ghost_err;         /* largest error of a compressed ghost value received
+                                 this step, from the actual run ranges (D-073)       */
+    double diag_kt, diag_cells;          /* SLHLB_DENORM_SAMPLE: kernel s, cell updates */
+    double diag_dn_int, diag_dn_gh;      /* largest sampled denormal count: interior, ghosts */
 } Block;
 
 typedef struct {
@@ -69,6 +83,10 @@ int  domain_init(Domain *d, int M, int base_n, int lmax, enum Workload w, int ra
 void domain_free(Domain *d);
 /* Hilbert-curve partition of the block grid; fills local blocks of this rank. */
 int  domain_create_blocks(Domain *d, Block *blocks, int max_blocks);
+/* Same, with rank r's share of the curve proportional to weight[r] (D-067;
+   NULL = equal shares); every rank gets at least one block. All ranks must
+   pass the same weights. */
+int  domain_create_blocks_w(Domain *d, Block *blocks, int max_blocks, const double *weight);
 void block_free(Block *b);
 int  block_alloc(Block *b, int n, int nf);
 /* Change resolution: prolong (conservative linear, minmod slopes; ghosts
@@ -107,11 +125,26 @@ typedef struct {
     int nreq, nseg, nfx;
     MPI_Request *req;
     double **buf;                 /* send and receive buffers               */
+    unsigned char **raw;          /* compressed receive buffers (D-068)     */
+    int *rq_a, *rq_z, nrq;        /* compressed receives: segments a..z-1   */
+    double **rq_dst;
     int *seg_li, *seg_face, *seg_len;
     double **seg_dst;             /* receive position of each segment       */
 } HaloExchange;
 extern int g_halo_aggregate;
 extern long g_halo_messages;
+/* Error-bounded halo compression of messages to ranks on another node
+   (D-068): 0 off, 1 FP32 (error <= 2^-24 |v| + 1e-30), 2 q16 (per face and
+   field min, max and 16-bit steps; error <= (max - min) / 131070 + 1e-280;
+   tiny values go out as exact zeros, see domain.c). g_halo_node[r]
+   = node of rank r (set by the simulator). */
+enum { HALO_RAW = 0, HALO_FP32 = 1, HALO_Q16 = 2 };
+extern int g_halo_compress;
+extern const int *g_halo_node;
+extern int g_halo_all;                  /* test hook: compress intra-node messages too */
+extern int g_halo_nosnap;               /* diagnosis: no zero snap of tiny values */
+extern double g_halo_comp_errmax;       /* largest compression error sent   */
+extern double g_halo_raw_bytes;         /* bytes the compressed messages would have had */
 double domain_exchange_begin(Domain *d, Block *blocks, int max_blocks, int nfx, int stage, HaloExchange *hx);
 void   domain_exchange_end(Domain *d, Block *blocks, int max_blocks, HaloExchange *hx);
 /* Drive MPI progress of a posted exchange (MPI_Testall); call between blocks

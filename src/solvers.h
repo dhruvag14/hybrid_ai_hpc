@@ -23,6 +23,15 @@
 #define NS_NU             0.01     /* Re = U L / nu = 100 */
 #define NS_C              3.0      /* artificial sound speed */
 #define NS_EPS_FACTOR     0.5      /* eps_p = factor * c * dx */
+/* Advection-diffusion (D-072): dT/dt + a.grad T = kappa lap T, constant
+   velocity a = (ADV_U, ADV_V) > 0, first-order upwind, explicit:
+     T' = T + r lap T - cx (T - T_W) - cy (T - T_S),
+   r = kappa dt/dx^2, cx = ADV_U dt/dx, cy = ADV_V dt/dx. Monotone (every
+   weight >= 0) when 4r + cx + cy <= 1; the time step keeps it at 0.8 on the
+   finest blocks. */
+#define ADV_KAPPA         5e-4
+#define ADV_U             1.0
+#define ADV_V             0.5
 
 typedef struct {
     double residual_sum;   /* navier: sum |du|+|dv| over updated cells */
@@ -33,6 +42,11 @@ typedef struct {
 double solver_dt(const Domain *d, int n_max);
 
 void heat_update(const Domain *d, Block *b, double dt, SolverStats *st);
+void adv_update(const Domain *d, Block *b, double dt, SolverStats *st);
+/* Scalar workloads (heat, advection-diffusion): one update of the field. */
+void scalar_update(const Domain *d, Block *b, double dt, SolverStats *st);
+/* r, cx, cy of a block with n cells per side for the time step dt. */
+void solver_adv_coeffs(const Domain *d, int n, double dt, double *r, double *cx, double *cy);
 void ns_velocity_update(const Domain *d, Block *b, double dt, SolverStats *st);
 void ns_pressure_update(const Domain *d, Block *b, double dt, SolverStats *st);
 
@@ -46,6 +60,7 @@ void ns_pressure_update(const Domain *d, Block *b, double dt, SolverStats *st);
 enum { PART_ALL = 0, PART_INTERIOR = 1, PART_RING = 2 };
 size_t solver_scratch(const Block *b);
 void   heat_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
+void   adv_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
 void   ns_velocity_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
 void   ns_pressure_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
 
@@ -56,6 +71,8 @@ void solver_inject_event(const Domain *d, Block *b);
 /* Undivided-difference refinement indicator over the interior. */
 double solver_indicator(const Domain *d, const Block *b);
 double solver_refine_threshold(const Domain *d);
+/* Same indicator, and in the same pass the max |value| of every field (D-065). */
+double solver_indicator_max(const Domain *d, const Block *b, double *maxabs);
 
 /* Diagnostics over the interior (ghosts must be current). */
 double heat_total(const Domain *d, const Block *b);            /* integral of T */

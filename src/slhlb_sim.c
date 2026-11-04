@@ -25,6 +25,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if defined(__SSE__) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
 #include "domain.h"
 #include "solvers.h"
@@ -56,7 +59,7 @@
 
 enum Balancer {BALANCER_PROPOSED, BALANCER_BASELINE, BALANCER_DIFFUSION, BALANCER_GREEDY, BALANCER_ZOLTAN, BALANCER_HYBRID_AI};
 static const char *balancer_names[] = {"proposed", "baseline", "diffusion", "greedy", "zoltan", "hybrid-ai"};
-static const char *workload_names[] = {"heat", "navier"};
+static const char *workload_names[] = {"heat", "navier", "advdiff"};
 
 static int g_verbose = 0;
 
@@ -92,7 +95,7 @@ static long g_gated = 0;              /* decisions where the gate blocked every 
 static double g_budget_now = 0.0;
 static int g_ablation = ABL_NONE;
 /* Kind of approximation the approximation action applies (D-060). */
-static int g_approx_kind = APPROX_COARSE;
+static int g_approx_kind = APPROX_FP32;      /* default since D-065 (was coarse) */
 static const char *approx_kind_names[] = {"coarse", "fp32", "auto"};
 #define APPROX_AUTO 2              /* --approx-kind auto: ratio-greedy over both kinds (D-062) */
 static double approx_ratio(int kind) { return kind == APPROX_FP32 ? FP32_COST_RATIO : APPROX_COST_RATIO; }
@@ -111,8 +114,42 @@ static double *g_free_blocks = NULL;
    FP32 block one FP64 step every SHADOW_INTERVAL_FP32 steps (D-062). */
 #define EFF_RATIO_COARSE (APPROX_COST_RATIO + 1.0 / SHADOW_INTERVAL)
 #define EFF_RATIO_FP32   (FP32_COST_RATIO + 1.0 / SHADOW_INTERVAL_FP32)
+/* Measured effective ratios (D-063): mean over all ranks' approximated
+   block-steps of (kernel + shadow/probe time) / FP64 full cost; the
+   constants above until a kind has EFF_MIN_SAMPLES samples. */
+#define EFF_MIN_SAMPLES 8
+static double g_eff[2] = {EFF_RATIO_COARSE, EFF_RATIO_FP32};
+static int g_steps_left = 0;       /* steps until the end of the run (FP32 reserve, D-063) */
+/* Knob epochs (D-064): with --approx-kind auto the run is cut into epochs of
+   KNOB_EPOCH steps (= INJECT_INTERVAL, one perturbation each); every epoch
+   uses one knob for all approximated blocks -- FP32, or coarse wherever the
+   block's budget allows (the rest FP32). Score: rank 0's measured step time
+   per full-resolution-equivalent cell update (everything the step costs:
+   memory contention, halos, AMR, checks), the first KNOB_SKIP steps of an
+   epoch left out while blocks convert. Epochs 0-3 alternate FP32 / coarse;
+   then the knob with the lower mean score, the other one every
+   KNOB_RECHECK-th epoch. Inputs are identical on all ranks (fused allgather),
+   so every rank switches at the same step. Block-level ratios (g_eff) are
+   kept as metrics only: they do not track step time on these nodes (D-063). */
+#define KNOB_EPOCH   8
+#define KNOB_SKIP    2
+#define KNOB_RECHECK 3
+static int g_knob = APPROX_FP32;
+static double g_knob_sum[2], g_ep_sum = 0.0;
+static int g_knob_n[2], g_ep_n = 0, g_ep_index = 0;
+static int next_knob(int ep) {
+    if (ep < 4) return (ep % 2 == 0) ? APPROX_FP32 : APPROX_COARSE;
+    double f = g_knob_n[APPROX_FP32] ? g_knob_sum[APPROX_FP32] / g_knob_n[APPROX_FP32] : 1e30;
+    double c = g_knob_n[APPROX_COARSE] ? g_knob_sum[APPROX_COARSE] / g_knob_n[APPROX_COARSE] : 1e30;
+    int best = (c < f) ? APPROX_COARSE : APPROX_FP32;
+    return (ep % KNOB_RECHECK == 0) ? 1 - best : best;
+}
+/* Predicted cost ratio of the hot rank's next approximation in the current
+   knob (plan valuation, replicated); 1 = nothing left to approximate. */
 static double auto_ratio(int hot) {
-    return (g_free_blocks && g_free_blocks[hot] > 0.0) ? EFF_RATIO_FP32 : EFF_RATIO_COARSE / EFF_RATIO_FP32;
+    int free_b = g_free_blocks && g_free_blocks[hot] > 0.0;
+    if (g_knob == APPROX_FP32) return free_b ? EFF_RATIO_FP32 : 1.0;
+    return free_b ? EFF_RATIO_COARSE : EFF_RATIO_COARSE / EFF_RATIO_FP32;
 }
 
 /* Strategies the engines choose between every cycle (D-053). */
@@ -148,6 +185,7 @@ static void init_topology(int size, int rank, MPI_Comm node_comm) {
     int leader = rank;
     MPI_Bcast(&leader, 1, MPI_INT, 0, node_comm);
     node_of = malloc(size * sizeof(int));
+    g_halo_node = node_of;                         /* halo compression between nodes (D-068) */
     MPI_Allgather(&leader, 1, MPI_INT, node_of, 1, MPI_INT, MPI_COMM_WORLD);
     num_nodes = 0;
     for (int r = 0; r < size; r++) if (node_of[r] == r) num_nodes++;
@@ -224,6 +262,12 @@ typedef struct {
     double err_k_sum[2], err_k_n[2];          /* per kind, whole run (D-062)       */
     double apx_kind_steps[2];                 /* approximate block-steps per kind  */
     int    apx_kind_count[3];                 /* approximations: coarse, fp32, fp32->coarse */
+    double eff_k_sum[2], eff_k_n[2];          /* measured effective cost ratio per kind (D-063) */
+    long   probes;                            /* coarse probes of FP32 blocks */
+    int    demotions;                         /* auto: coarse -> FP32 when its share is spent */
+    int    knob_conversions;                  /* blocks converted at knob epoch changes (D-064) */
+    long   cfid_conversions;                  /* blocks converted by carbon-elastic fidelity (D-066) */
+    double e_band[3];                         /* measured energy (J) per carbon band (D-066) */
     double ns_residual_sum, ns_residual_cells;
     long   act_mig, act_apx, act_none, act_mig_local;
     long   strat[N_STRAT];          /* strategy chosen per decision (D-053)        */
@@ -322,9 +366,10 @@ static int migrate_block(Block *blocks, int src, int dest, int idx, int step, Pe
                 block_alloc(b, hdr[5], hdr[6]);
                 size_t cnt = (size_t)b->nf * FSTRIDE(b->n) * FSTRIDE(b->n);
                 MPI_Recv(b->f, (int)cnt, MPI_DOUBLE, src, TAG_MIG_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-                double tail[3];
-                MPI_Recv(tail, 3, MPI_DOUBLE, src, TAG_MIG_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-                b->cost_ema = tail[0]; b->err_acc = tail[1]; b->cost_var = tail[2];
+                double tail[7];
+                MPI_Recv(tail, 7, MPI_DOUBLE, src, TAG_MIG_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                b->cost_ema = tail[0]; b->err_acc = tail[1]; b->cost_var = tail[2]; b->cost_full = tail[3]; b->err_probe = tail[4];
+                b->bound_m_next = tail[5]; b->bound_m_ok = (int)tail[6];
                 if (b->approx && b->approx_kind == APPROX_FP32) block_set_fp32(b, 1);   /* D-060 */
                 b->locked_until = step + LOCK_STEPS;
                 b->active = 1;
@@ -345,8 +390,9 @@ static int migrate_block(Block *blocks, int src, int dest, int idx, int step, Pe
                 block_sync64(b);                                   /* FP32 block: send its current data */
                 MPI_Send(hdr, 9, MPI_INT, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
                 MPI_Send(b->f, (int)cnt, MPI_DOUBLE, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
-                double tail[3] = {b->cost_ema, b->err_acc, b->cost_var};
-                MPI_Send(tail, 3, MPI_DOUBLE, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
+                double tail[7] = {b->cost_ema, b->err_acc, b->cost_var, b->cost_full, b->err_probe,
+                                  b->bound_m_next, (double)b->bound_m_ok};
+                MPI_Send(tail, 7, MPI_DOUBLE, dest, TAG_MIG_DATA, MPI_COMM_WORLD);
                 ps->total_bytes += (double)cnt * sizeof(double) + sizeof(hdr) + sizeof(tail);
                 block_free(b);
                 ps->migrations++;
@@ -372,45 +418,130 @@ static int pick_costliest(Block *blocks, int step, int need_not_approx) {
     return best;
 }
 
-/* Ratio-greedy allocation of the error budget (D-062, --approx-kind auto):
-   on the hot rank, among the blocks that may still spend error (not banned,
-   accumulated error below the budget), the item with the largest predicted
-   saving per unit of expected per-step error:
-     FP32 on a full block       saving c (1 - r32)          error e32
-     coarse on a full block     saving c (1 - rc)           error ec
-     upgrade FP32 -> coarse     saving c/r32' (r32 - rc)    error ec - e32
-   (c measured cost, r* effective cost ratios with the shadow samples, r32'
-   the plain FP32 ratio of the measured cost, e* the measured mean errors of
-   each kind). This is the
-   greedy rule of the fractional knapsack: the budget buys the cheapest time
-   first, so FP32 goes on every block before any block is coarsened. Returns
-   the block and sets *kind and *upgrade. */
+/* Coarse block back to FP32 at full resolution (D-063). */
+static void demote_to_fp32(const Domain *d, Block *b) {
+    b->approx_kind = APPROX_FP32; b->err_measured = 0;
+    b->err_probe = -1.0;                                /* re-upgrade only on a fresh probe */
+    block_apply_resolution(d, b);                       /* prolong, then FP32 copy */
+    b->cost_ema *= FP32_COST_RATIO / APPROX_COST_RATIO; /* until re-measured */
+}
+
+/* Coarsen block b (full FP64 or FP32) with the exact first-step reference. */
+static void make_coarse(const Domain *d, Block *b) {
+    double before = b->approx ? approx_ratio(b->approx_kind) : 1.0;
+    block_sync64(b);
+    size_t cnt = (size_t)b->nf * FSTRIDE(b->n) * FSTRIDE(b->n);
+    free(b->fine0);
+    b->fine0 = malloc(cnt * sizeof(double));
+    if (b->fine0) { memcpy(b->fine0, b->f, cnt * sizeof(double)); b->fine0_n = b->n; }
+    if (!b->approx) { b->cost_full = b->cost_ema + b->amr_ema; b->err_probe = -1.0; }
+    b->approx = 1; b->approx_kind = APPROX_COARSE; b->err_measured = 0;
+    block_apply_resolution(d, b);
+    b->cost_ema *= APPROX_COST_RATIO / before;          /* until re-measured */
+}
+
+/* May block b spend one more coarse step (D-063 budget room and FP32 reserve)? */
+static int coarse_fits(const Domain *d, const Block *b) {
+    if ((block_req_n(d, b) / 2) < 4) return 0;
+    double e32 = g_err_kind[APPROX_FP32] > 1e-12 ? g_err_kind[APPROX_FP32] : 1e-12;
+    double ec = (b->approx && b->approx_kind == APPROX_FP32 && b->err_probe >= 0.0) ? b->err_probe : g_err_kind[APPROX_COARSE];
+    double room = g_budget_now > 0.0 ? g_budget_now - b->err_acc : 1e30;
+    return ec <= room - e32 * g_steps_left;
+}
+
+/* Approximation choice under auto (D-062 budget, D-064 knob): on the hot rank
+   the eligible item with the largest saving (fixed effective ratios, used
+   only to rank items of one rank against each other) among: FP32 on a full
+   block; in a coarse epoch also coarse on a full block and FP32 -> coarse,
+   where coarse_fits(). Returns the block and sets *kind and *upgrade. */
 static int choose_approx_auto(const Domain *d, Block *blocks, int step, int *kind, int *upgrade) {
     double e32 = g_err_kind[APPROX_FP32] > 1e-12 ? g_err_kind[APPROX_FP32] : 1e-12;
-    double ec = g_err_kind[APPROX_COARSE] > e32 * 1.01 ? g_err_kind[APPROX_COARSE] : e32 * 1.01;
     int best = -1;
-    double bq = 0.0;
+    double bs = 0.0;
     for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
         Block *b = &blocks[i];
         if (!b->active || b->locked_until > step || b->approx_ban_until > step) continue;
-        if (g_budget_now > 0.0 && b->err_acc >= g_budget_now) continue;
-        double c = b->cost_ema > 0.0 ? b->cost_ema : 1e-9;
-        /* an item fits only if one step of its expected error stays within
-           the block's remaining budget */
         double room = g_budget_now > 0.0 ? g_budget_now - b->err_acc : 1e30;
-        int coarse_ok = (block_req_n(d, b) / 2) >= 4 && ec <= room;
         if (e32 > room) continue;
+        double c = b->cost_ema > 0.0 ? b->cost_ema : 1e-9;
+        int cf = (g_knob == APPROX_COARSE) && coarse_fits(d, b);
+        double s = 0.0; int k = -1, up = 0;
         if (!b->approx) {
-            double q = c * (1.0 - EFF_RATIO_FP32) / e32;
-            if (q > bq) { bq = q; best = i; *kind = APPROX_FP32; *upgrade = 0; }
-            q = c * (1.0 - EFF_RATIO_COARSE) / ec;
-            if (coarse_ok && q > bq) { bq = q; best = i; *kind = APPROX_COARSE; *upgrade = 0; }
-        } else if (b->approx_kind == APPROX_FP32 && coarse_ok) {
-            double q = c / FP32_COST_RATIO * (EFF_RATIO_FP32 - EFF_RATIO_COARSE) / (ec - e32);
-            if (q > bq) { bq = q; best = i; *kind = APPROX_COARSE; *upgrade = 1; }
+            if (cf) { s = c * (1.0 - EFF_RATIO_COARSE); k = APPROX_COARSE; }
+            else    { s = c * (1.0 - EFF_RATIO_FP32);   k = APPROX_FP32; }
+        } else if (b->approx_kind == APPROX_FP32 && cf) {
+            double full = b->cost_full > 0.0 ? b->cost_full : c / FP32_COST_RATIO;
+            s = full * (EFF_RATIO_FP32 - EFF_RATIO_COARSE); k = APPROX_COARSE; up = 1;
         }
+        if (k >= 0 && s > bs) { bs = s; best = i; *kind = k; *upgrade = up; }
     }
     return best;
+}
+
+/* Carbon-elastic fidelity (D-066), --carbon-fidelity K_clean,K_mid,K_dirty
+   with K in {fp64, fp32, coarse}: the fidelity of the whole domain follows
+   the grid's carbon band (clean < p25 <= mid <= p75 < dirty of the trace),
+   set at the start of every step from that step's intensity. Every block is
+   brought to the band's knob: fp64 = full precision; fp32 = FP32 where its
+   budget room allows; coarse = coarse where coarse_fits() (FP32 reserve and
+   probed error), else FP32. The error budget, shadow checks, demotion and,
+   with fp64/fp32 only, the heat error bound (D-065) all apply; the load
+   balancer's own approximation action is off (fidelity is global). */
+#define CFID_FP64 (-1)
+static int g_cfid_on = 0, g_cfid[3] = {CFID_FP64, CFID_FP64, CFID_FP64};
+static const char *cfid_name(int k) { return k == APPROX_FP32 ? "fp32" : (k == APPROX_COARSE ? "coarse" : "fp64"); }
+static int parse_cfid(const char *s) {
+    int n = 0;
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s", s);
+    for (char *tok = strtok(buf, ","); tok && n < 3; tok = strtok(NULL, ","), n++)
+        g_cfid[n] = !strcmp(tok, "fp32") ? APPROX_FP32 : (!strcmp(tok, "coarse") ? APPROX_COARSE : CFID_FP64);
+    return n == 3;
+}
+
+/* Bring this rank's blocks to fidelity `knob` (D-066). */
+static int g_bound_tripped_fwd(void);
+static void apply_fidelity(const Domain *d, Block *blocks, int knob, int step, PerfState *ps) {
+    if (g_bound_tripped_fwd() >= 0) knob = CFID_FP64;       /* bound guard / tolerance (D-074) */
+    double e32 = g_err_kind[APPROX_FP32] > 1e-12 ? g_err_kind[APPROX_FP32] : 1e-12;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        double room = g_budget_now > 0.0 ? g_budget_now - b->err_acc : 1e30;
+        int fp32_ok = b->approx_ban_until <= step && e32 <= room;
+        if (knob == CFID_FP64) {
+            if (!b->approx) continue;
+            double r = approx_ratio(b->approx_kind);
+            b->approx = 0; b->err_measured = 0;
+            block_apply_resolution(d, b);
+            b->cost_ema /= r;
+            ps->cfid_conversions++;
+        } else if (knob == APPROX_FP32 || !coarse_fits(d, b) || b->approx_ban_until > step) {
+            if (b->approx && b->approx_kind == APPROX_COARSE) { demote_to_fp32(d, b); ps->cfid_conversions++; }
+            else if (!b->approx && fp32_ok) {
+                b->cost_full = b->cost_ema + b->amr_ema; b->err_probe = -1.0;
+                b->approx = 1; b->approx_kind = APPROX_FP32; b->err_measured = 0;
+                block_apply_resolution(d, b);
+                b->cost_ema *= FP32_COST_RATIO;
+                ps->cfid_conversions++;
+            }
+        } else if (!b->approx || b->approx_kind == APPROX_FP32) {   /* coarse, fits */
+            make_coarse(d, b);
+            ps->cfid_conversions++;
+        }
+    }
+}
+
+/* New knob epoch (D-064): bring this rank's approximated blocks to the knob. */
+static void convert_to_knob(const Domain *d, Block *blocks, PerfState *ps) {
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active || !b->approx) continue;
+        if (g_knob == APPROX_FP32 && b->approx_kind == APPROX_COARSE) { demote_to_fp32(d, b); ps->knob_conversions++; }
+        else if (g_knob == APPROX_COARSE && b->approx_kind == APPROX_FP32 && coarse_fits(d, b)) {
+            make_coarse(d, b); ps->apx_kind_count[2]++; ps->knob_conversions++;
+        }
+    }
 }
 
 /* Hilbert outlier: movable block farthest from the rank's mean curve position. */
@@ -718,9 +849,43 @@ static int g_shadow_debug = 0;
 static double *dbg_shadow[MAX_LOCAL_BLOCKS][3];
 static int dbg_n[MAX_LOCAL_BLOCKS], dbg_first[MAX_LOCAL_BLOCKS];
 
+/* Coarse probe (D-063): restriction of fine data F (n cells, with ghosts) to
+   n/2 cells -- interior 2x2 averages, face ghosts pairwise averages, corners
+   copied -- so an FP32 block can measure what coarsening it would cost. */
+static double *restrict_with_ghosts(const double *F, int n, int nf) {
+    int nc = n / 2, sf = FSTRIDE(n), sc = FSTRIDE(nc);
+    size_t fsf = (size_t)sf * sf, fsc = (size_t)sc * sc;
+    double *C = calloc((size_t)nf * fsc, sizeof(double));
+    if (!C) return NULL;
+    for (int k = 0; k < nf; k++) {
+        const double *A = F + k * fsf;
+        double *B = C + k * fsc;
+#define FI(i, j) A[(size_t)(j) * sf + (i)]
+#define CI(i, j) B[(size_t)(j) * sc + (i)]
+        for (int J = 1; J <= nc; J++)
+            for (int I = 1; I <= nc; I++)
+                CI(I, J) = 0.25 * (FI(2 * I - 1, 2 * J - 1) + FI(2 * I, 2 * J - 1) + FI(2 * I - 1, 2 * J) + FI(2 * I, 2 * J));
+        for (int T = 1; T <= nc; T++) {
+            CI(0, T) = 0.5 * (FI(0, 2 * T - 1) + FI(0, 2 * T));
+            CI(nc + 1, T) = 0.5 * (FI(n + 1, 2 * T - 1) + FI(n + 1, 2 * T));
+            CI(T, 0) = 0.5 * (FI(2 * T - 1, 0) + FI(2 * T, 0));
+            CI(T, nc + 1) = 0.5 * (FI(2 * T - 1, n + 1) + FI(2 * T, n + 1));
+        }
+        CI(0, 0) = FI(0, 0); CI(nc + 1, 0) = FI(n + 1, 0); CI(0, nc + 1) = FI(0, n + 1); CI(nc + 1, nc + 1) = FI(n + 1, n + 1);
+#undef FI
+#undef CI
+    }
+    return C;
+}
+
+static void step_copy(Domain *d, Block *s, double dt) {
+    if (d->workload != WORKLOAD_NAVIER) scalar_update(d, s, dt, NULL);
+    else { ns_velocity_update(d, s, dt, NULL); domain_apply_bc(d, s, 2); ns_pressure_update(d, s, dt, NULL); }
+}
+
 static void shadow_step(Domain *d, Block *b, double dt) {
     Block s = *b; s.f = b->shadow; s.n = b->shadow_n; s.shadow = NULL; s.fine0 = NULL; s.f32 = NULL;
-    if (d->workload == WORKLOAD_HEAT) heat_update(d, &s, dt, NULL);
+    if (d->workload != WORKLOAD_NAVIER) scalar_update(d, &s, dt, NULL);
     else { ns_velocity_update(d, &s, dt, NULL); domain_apply_bc(d, &s, 2); ns_pressure_update(d, &s, dt, NULL); }
 }
 
@@ -740,7 +905,7 @@ static int g_learner = LEARNER_SELECT;     /* D-058: strategy selection by defau
    decision (except hybrid-ai, whose model runs on rank 0), and the "approx
    applied" flag rides on the table sync. 0 = pre-D-050 separate calls. */
 static int g_fused = 1;
-#define EXT 17                         /* doubles per rank in the fused allgather */
+#define EXT 21                         /* doubles per rank in the fused allgather */
 static double *g_scratch[MAX_LOCAL_BLOCKS];
 static size_t g_scratch_len[MAX_LOCAL_BLOCKS];
 
@@ -766,6 +931,268 @@ static void tm_mark(int next) {
     double now = MPI_Wtime();
     if (g_tm_on) g_tm[g_tm_cur] += now - g_tm_last;
     g_tm_last = now; g_tm_cur = next;
+}
+
+/* Speed placement (D-067): every rank times the workload's own kernel on one
+   base-size FP64 block, all ranks at once (so memory contention between the
+   node's ranks is included), best of 3 rounds of 10 updates; the inverse
+   times weight the initial Hilbert partition. */
+static int g_placement_speed = 0;
+static int g_place_uniform = 0;          /* speed requested, cores found equal: even */
+#define PLACE_HETERO 0.5
+static void emulate_slow(double t0);
+static double *calibrate_speed(Domain *d, int size) {
+    Block tb;
+    memset(&tb, 0, sizeof tb);
+    double *w = malloc((size_t)size * sizeof(double)), best = 1e30;
+    if (block_alloc(&tb, d->base_n, d->nf) == 0) {
+        tb.bx = tb.by = 0;
+        solver_init_block(d, &tb);
+        double dt = solver_dt(d, d->base_n);
+        for (int rep = 0; rep < 4; rep++) {
+            MPI_Barrier(MPI_COMM_WORLD);
+            double t0 = MPI_Wtime();
+            for (int s = 0; s < 10; s++) {
+                double ts = MPI_Wtime();
+                if (d->workload != WORKLOAD_NAVIER) scalar_update(d, &tb, dt, NULL);
+                else { ns_velocity_update(d, &tb, dt, NULL); ns_pressure_update(d, &tb, dt, NULL); }
+                emulate_slow(ts);
+            }
+            double t = MPI_Wtime() - t0;
+            if (rep > 0 && t < best) best = t;          /* round 0 warms caches */
+        }
+        block_free(&tb);
+    }
+    double inv = best < 1e29 ? 1.0 / best : 0.0;
+    MPI_Allgather(&inv, 1, MPI_DOUBLE, w, 1, MPI_DOUBLE, MPI_COMM_WORLD);
+    /* Weight only when the cores really differ (slowest < PLACE_HETERO x the
+       fastest, e.g. E- vs P-cores): on equal cores the spread is calibration
+       noise and cost 7-9 % on the cluster at 8 ranks per node (D-067). */
+    double wmin = 1e30, wmax = 0.0;
+    for (int r = 0; r < size; r++) { if (w[r] < wmin) wmin = w[r]; if (w[r] > wmax) wmax = w[r]; }
+    if (wmax <= 0.0 || wmin / wmax >= PLACE_HETERO) { g_place_uniform = 1; free(w); return NULL; }
+    return w;
+}
+
+/* ===================================================== error bound (D-065)
+ * Guaranteed end-to-end bound for heat with FP32 blocks, max norm, against
+ * the FP64 run with the same AMR history (METRIC_AMR_HASH):
+ *  - FTCS with r = kappa dt / dx^2 <= 1/4 is a convex combination of the cell
+ *    and its 4 neighbours; halo copy, averaging (coarser receiver) and
+ *    replication (finer receiver) and the zero-flux walls are convex too, so
+ *    one substep cannot increase the max-norm difference of two runs;
+ *  - one substep: only the block's edge cells see a neighbour, with weight r
+ *    (corner cells 2r), so B_b <- B_b + 2r max(0, B_nbr - B_b) + local
+ *    rounding, B_nbr the largest face neighbour's bound; FP32 block (unit roundoff u = 2^-24, the
+ *    kernel's operation order, inputs bounded by M = global max |T| at the
+ *    start of the step, max principle): delta <= (1 + 34 r) u M  (17 u M for
+ *    the four-term Laplacian sum, 2 x 8 u M for r and the product, u M for
+ *    the update, r u M for the FP32 ghosts; M per block = max |T| at the
+ *    step start over the 5 x 5 blocks around it, which bounds every value the
+ *    block's two substeps can read, by the max principle); FP64 blocks 2 (1 + 34 r) u64 M
+ *    (both runs round in FP64);
+ *  - every FP32 conversion of a block (entering FP32, resize, perturbation
+ *    event) adds u M once;
+ *  - refinement (conservative linear prolongation, minmod slopes in x and y,
+ *    offsets +-1/4; minmod is 1-Lipschitz): a child differs by at most the
+ *    parent's error plus 1/4 of two slope errors, each at most the error of
+ *    the parent and of a neighbour cell (a ghost on the block's edge):
+ *    B_b <- 1.5 B_b + 0.5 max(B_b, B_nbr); averaging on coarsening does not
+ *    grow it.
+ * The bound is max_b B_b; final fields are block averages, which do not grow
+ * it either. Valid only for heat, no coarse approximation, r <= 1/4; for
+ * Navier-Stokes the same bookkeeping is printed as an accounting figure only
+ * (nonlinear, not max-norm non-expansive).
+ */
+#define BT_W 8                          /* doubles per block in the bound table (D-073) */
+static int g_bound = 0;                 /* --bound: track the bound (one Allreduce per step) */
+static int g_ftz = 1;                   /* denormals flushed in hardware (D-069) */
+static double g_bound_limit = 0.0;      /* --bound-limit L: keep the bound <= L x M0 (guard) */
+static int g_bound_tripped = -1;        /* step the guard stopped FP32, -1 = never */
+/* --tolerance eps (D-074): certified operation, relative to M0. A
+   refinement can double the bound (minmod prolongation is 1-Lipschitz), so
+   rounding errors made early are amplified by every later refinement: the
+   error budget is best spent late. The run starts in FP64; after every step
+   the controller projects the end bound if FP32 ran from now on,
+     P = (B + steps_left x d32) x exp(g x steps_left) x headroom,
+   d32 = the largest per-step growth FP32 can cause (max over blocks of the
+         bound's local terms for an FP32 block, plus one conversion; spreading
+         never raises the maximum), a guaranteed figure,
+   g   = observed log-amplification of the bound by refinements per step,
+         sum log(max B after / before refinement) / max(steps, 8): a forecast.
+   P < 0.8 eps: FP32 allowed; P >= eps: every block back to FP64. The bound is
+   a guarantee in every case; whether the end bound met eps depends on the
+   refinements still to come and is measured and reported (TOL_MET). */
+static double g_tol = 0.0, g_tol_head = 1.0, g_tol_proj = 0.0, g_tol_d32 = 0.0;
+static double g_tol_amp_log = 0.0;
+static int g_steps_left_now = 0, g_tol_first_on = -1, g_tol_switches = 0, g_tol_off = 0;
+static double *g_eb = NULL, *g_eb_tab = NULL;
+static double g_bound_M0 = 0.0, g_bound_Mmax = 0.0;
+static int g_bound_coarse = 0, g_bound_rmax_bad = 0;
+static unsigned long long g_amr_hash = 0;
+static double bound_rel_now(void) {
+    double b = 0.0;
+    for (int id = 0; id < g_bt_dom->nb; id++) if (g_eb[id] > b) b = g_eb[id];
+    return g_bound_M0 > 0.0 ? b / g_bound_M0 : 0.0;
+}
+
+/* Bound table, BT_W doubles per block (D-065, generalised in D-073):
+     [0] solved in FP32   [1] gamma: rounding weight of the scheme
+     [2] refined          [3] FP32 conversions of the data this step (in u32 M)
+     [4] max |field| (M)  [5] ghost weight: total weight of the ghost cells
+                              in an edge (corner) cell = spread of the bound
+     [6] scheme not monotone at this block's time step (bound invalid)
+     [7] largest error of a compressed ghost actually received (absolute) */
+static int g_bound_refined_now = 0;     /* a refinement in this step's table */
+
+/* Scheme constants of one block (D-073). A monotone explicit scheme
+   T' = sum_k w_k T_k, w_k >= 0, sum w_k = 1, is max-norm non-expansive, so a
+   perturbation is never amplified; only its spread to neighbouring blocks and
+   the new rounding errors of every step add up.
+   heat (FTCS): w = 1 - 4r, r (x4); edge cell: ghost weight r, corner 2r.
+     rounding of one cell update <= (1 + 34 r) u M, plus the corner cell's two
+     rounded ghost values (2 r u M, of which r was already counted): 1 + 35 r.
+     Monotone for r <= 1/4.
+   advdiff (upwind): w = 1 - 4r - cx - cy, r + cx (W), r + cy (S), r (E, N);
+     rounding <= (3 + 57 r + 10 cx + 8 cy) u M plus the rounded ghosts of a
+     corner cell ((2 r + cx + cy) u M): 3 + 59 r + 11 cx + 9 cy. Monotone for
+     4r + cx + cy <= 1. Navier-Stokes: accounting only (not monotone). */
+static void bound_scheme(const Domain *d, int n, double dt, double *gam, double *spread, double *bad) {
+    if (d->workload == WORKLOAD_ADVDIFF) {
+        double r, cx, cy;
+        solver_adv_coeffs(d, n, dt, &r, &cx, &cy);
+        *gam = 3.0 + 59.0 * r + 11.0 * cx + 9.0 * cy;
+        *spread = 2.0 * r + cx + cy;
+        *bad = (4.0 * r + cx + cy > 1.0 + 1e-12) ? 1.0 : 0.0;
+        return;
+    }
+    double dx = cell_dx(d, n);
+    double r = (d->workload == WORKLOAD_HEAT) ? HEAT_KAPPA * dt / (dx * dx) : 0.25;
+    *gam = 1.0 + 35.0 * r;
+    *spread = 2.0 * r;
+    *bad = (d->workload != WORKLOAD_HEAT || r > 0.25 + 1e-12) ? 1.0 : 0.0;
+}
+
+static void bound_update(const Domain *d, double dt, int substeps, int workload_heat) {
+    const double u32 = 5.9604644775390625e-8, u64 = 1.1102230246251565e-16;
+    int nb = d->nb, M = d->M;
+    double Mg = g_eb_tab[0];
+    if (Mg > g_bound_Mmax) g_bound_Mmax = Mg;
+    double *nw = malloc((size_t)nb * sizeof(double));
+    for (int id = 0; id < nb; id++) if (g_eb_tab[1 + BT_W * (size_t)id + 6] > 0.5) g_bound_rmax_bad = 1;
+    g_tol_d32 = 0.0;
+    for (int s = 0; s < substeps; s++) {
+        for (int id = 0; id < nb; id++) {
+            const double *e = g_eb_tab + 1 + BT_W * (size_t)id;
+            int bx = id % M, by = id / M;
+            double Mb = 0.0;                                  /* 5 x 5 window max */
+            for (int dy = -2; dy <= 2; dy++)
+                for (int dx = -2; dx <= 2; dx++) {
+                    int x = bx + dx, y = by + dy;
+                    if (x < 0 || y < 0 || x >= M || y >= M) continue;
+                    double v = g_eb_tab[1 + BT_W * (size_t)(y * M + x) + 4];
+                    if (v > Mb) Mb = v;
+                }
+            double m = g_eb[id];
+            if (bx > 0 && g_eb[id - 1] > m) m = g_eb[id - 1];
+            if (bx < M - 1 && g_eb[id + 1] > m) m = g_eb[id + 1];
+            if (by > 0 && g_eb[id - M] > m) m = g_eb[id - M];
+            if (by < M - 1 && g_eb[id + M] > m) m = g_eb[id + M];
+            double gam = e[1], wg = e[5];
+            double spread = wg < 1.0 ? wg : 1.0;                /* edge-cell weight */
+            double delta = (e[0] > 0.5 ? gam * u32 : 2.0 * gam * u64) * Mb;
+            /* FTZ / DAZ (D-069): a flushed input or result is off by less than
+               the smallest normal number, 2^-126 (FP32) / 2^-1022 (FP64); the
+               kernels have <= 17 operations per cell, weighted at most gamma */
+            if (g_ftz) delta += gam * 17.0 * (e[0] > 0.5 ? 1.1754943508222875e-38 : 2.0 * 2.2250738585072014e-308);
+            /* compressed ghosts (D-068): the error actually received, from the
+               run ranges the receiver decoded (D-073); a ghost enters an edge
+               (corner) cell with weight at most wg */
+            if (g_halo_compress != HALO_RAW) delta += wg * e[7];
+            if (s == 0) delta += e[3] * u32 * Mb;           /* conversions of this step */
+            if (s == 0 && g_tol > 0.0) {                    /* growth per step if this block ran FP32 */
+                double d32 = gam * u32 * Mb + (g_ftz ? gam * 17.0 * 1.1754943508222875e-38 : 0.0)
+                           + (g_halo_compress != HALO_RAW ? wg * e[7] : 0.0);
+                d32 = substeps * d32 + u32 * Mb;
+                if (d32 > g_tol_d32) g_tol_d32 = d32;
+            }
+            nw[id] = g_eb[id] + spread * (m - g_eb[id]) + delta;
+        }
+        memcpy(g_eb, nw, (size_t)nb * sizeof(double));
+    }
+    g_bound_refined_now = 0;
+    double pre = 0.0, post = 0.0;
+    for (int id = 0; id < nb; id++) if (g_eb[id] > pre) pre = g_eb[id];
+    for (int id = 0; id < nb; id++) {                     /* refinement after the solve */
+        if (g_eb_tab[1 + BT_W * (size_t)id + 2] < 0.5) { nw[id] = g_eb[id]; continue; }
+        g_bound_refined_now = 1;
+        int bx = id % M, by = id / M;
+        double m = g_eb[id];
+        if (bx > 0 && g_eb[id - 1] > m) m = g_eb[id - 1];
+        if (bx < M - 1 && g_eb[id + 1] > m) m = g_eb[id + 1];
+        if (by > 0 && g_eb[id - M] > m) m = g_eb[id - M];
+        if (by < M - 1 && g_eb[id + M] > m) m = g_eb[id + M];
+        nw[id] = 1.5 * g_eb[id] + 0.5 * m;
+    }
+    memcpy(g_eb, nw, (size_t)nb * sizeof(double));
+    for (int id = 0; id < nb; id++) if (g_eb[id] > post) post = g_eb[id];
+    if (pre > 0.0 && post > pre) g_tol_amp_log += log(post / pre);
+    free(nw);
+    (void)dt; (void)workload_heat;
+}
+
+/* Reduce the bound table (unless already reduced into `reduced`) and update
+   the per-block bounds; M0 / Mmax from the per-block maxima. */
+static void bound_reduce_update(const Domain *d, double dt, int substeps, int heat, int step,
+                                const double *reduced, int have) {
+    size_t tl = 1 + BT_W * (size_t)d->nb;
+    if (have) memcpy(g_eb_tab, reduced, tl * sizeof(double));
+    else MPI_Allreduce(MPI_IN_PLACE, g_eb_tab, (int)tl, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double mg = 0.0;
+    for (int id = 0; id < d->nb; id++) if (g_eb_tab[1 + BT_W * (size_t)id + 4] > mg) mg = g_eb_tab[1 + BT_W * (size_t)id + 4];
+    g_eb_tab[0] = mg;
+    if (step == 0) g_bound_M0 = mg;
+    bound_update(d, dt, substeps, heat);
+}
+
+/* Guard (--bound-limit): half the limit reached -> every FP32 block back to
+   FP64 and no new approximation; FP64 adds ~1e-16 per step, refinements can
+   still scale the bound by up to 1.5x per event (D-065). */
+static int g_bound_tripped_fwd(void) { return g_bound_tripped; }
+static void bound_guard(const Domain *d, Block *blocks, int step) {
+    double now = bound_rel_now();
+    int trip = 0;
+    static int trace = -1;                                  /* SLHLB_BOUND_TRACE=1: per-step bound */
+    if (trace < 0) trace = getenv("SLHLB_BOUND_TRACE") ? 1 : 0;
+    if (trace && d->rank == 0) {
+        int n32 = 0;
+        for (int id = 0; id < d->nb; id++) if (g_eb_tab[1 + BT_W * (size_t)id] > 0.5) n32++;
+        printf("BOUND_TRACE step=%d rel=%.6e refined=%d fp32_blocks=%d M=%.4e\n", step, now, g_bound_refined_now, n32, g_eb_tab[0]);
+    }
+    if (g_tol > 0.0) {
+        int left = g_steps_left_now - 1;                    /* steps after this one */
+        if (left < 0) left = 0;
+        double g = g_tol_amp_log / (step + 1 > 8 ? step + 1 : 8);
+        double ex = g * left, rate = g_bound_M0 > 0.0 ? g_tol_d32 / g_bound_M0 : 0.0;
+        g_tol_proj = (now + left * rate) * exp(ex < 700.0 ? ex : 700.0) * g_tol_head;
+        if (trace && d->rank == 0) printf("TOL_TRACE step=%d proj=%.4e rate=%.3e g=%.4f off=%d\n", step, g_tol_proj, rate, g, g_tol_off);
+        if (!g_tol_off && g_tol_proj >= g_tol) { trip = 1; g_tol_off = 1; }
+        else if (g_tol_off && g_tol_proj < 0.8 * g_tol && g_bound_limit <= 0.0) {  /* FP32 from the next step */
+            g_tol_off = 0; g_bound_tripped = -1; g_tol_switches++;
+            if (g_tol_first_on < 0) g_tol_first_on = step + 1;
+            return;
+        }
+    }
+    if (g_bound_limit > 0.0 && g_bound_tripped < 0 && now >= 0.5 * g_bound_limit) trip = 1;
+    if (!trip) return;
+    if (g_tol > 0.0) g_tol_switches++;
+    g_bound_tripped = step;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
+        if (blocks[i].active && blocks[i].approx) {
+            blocks[i].approx = 0; blocks[i].err_measured = 0;
+            block_apply_resolution(d, &blocks[i]);
+            blocks[i].cost_ema /= approx_ratio(blocks[i].approx_kind);
+        }
 }
 
 /* Test hook (D-061): SLHLB_EMULATE_SLOW=k makes the upper half of each node's
@@ -814,7 +1241,8 @@ static void finish_block(Domain *d, Block *b, int i, double dt, double *block_ti
 
 static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
                           double *block_time, int do_shadow, SolverStats *st) {
-    PartUpdate first = (d->workload == WORKLOAD_HEAT) ? heat_update_part : ns_velocity_update_part;
+    PartUpdate first = (d->workload == WORKLOAD_NAVIER) ? ns_velocity_update_part
+                     : (d->workload == WORKLOAD_ADVDIFF) ? adv_update_part : heat_update_part;
     exchange_overlapped(d, blocks, dt, ps, block_time, st, d->nf, 0, first);
 
     for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
@@ -834,11 +1262,34 @@ static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
                 }
                 b->shadow = dbg_shadow[i][mode]; dbg_shadow[i][mode] = NULL;
             } else if (block_make_shadow(b, mode) == 0) {
+                /* FP32 block (D-063): also one coarse step from the same FP64
+                   state, compared with the FP64 reference below */
+                double *probe = NULL;
+                int nc = b->n / 2;
+                if (b->f32 && nc >= 4) probe = restrict_with_ghosts(b->shadow, b->n, b->nf);
                 shadow_step(d, b, dt);
+                if (probe) {
+                    Block pb = *b; pb.f = probe; pb.n = nc; pb.f32 = NULL; pb.shadow = NULL; pb.fine0 = NULL;
+                    step_copy(d, &pb, dt);
+                    size_t cnt = (size_t)b->nf * FSTRIDE(b->n) * FSTRIDE(b->n);
+                    pb.shadow = malloc(cnt * sizeof(double));
+                    if (pb.shadow) {
+                        memcpy(pb.shadow, b->shadow, cnt * sizeof(double));
+                        pb.shadow_n = b->n;
+                        double e = block_shadow_error(&pb, d->workload != WORKLOAD_NAVIER ? 1 : 2);   /* frees pb.shadow */
+                        if (e >= 0.0) {
+                            b->err_probe = e;
+                            ps->err_k_sum[APPROX_COARSE] += e; ps->err_k_n[APPROX_COARSE] += 1.0;
+                            ps->probes++;
+                        }
+                    }
+                    free(probe);
+                }
             }
             dbg_first[i] = !b->err_measured;
             free(b->fine0); b->fine0 = NULL;           /* used once */
             ps->shadow_time += MPI_Wtime() - ts;
+            b->shadow_t += MPI_Wtime() - ts;
         }
         finish_block(d, b, i, dt, block_time, st, first);
     }
@@ -852,7 +1303,7 @@ static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
         if (!b->active) continue;
         if (b->approx) { ps->approx_block_steps += 1.0; ps->apx_band[ps->carbon_band] += 1.0; ps->apx_kind_steps[b->approx_kind] += 1.0; }
         if (b->shadow && g_shadow_debug) {
-            int nfc = d->workload == WORKLOAD_HEAT ? 1 : 2;
+            int nfc = d->workload != WORKLOAD_NAVIER ? 1 : 2;
             double em[3];
             double *keep = b->shadow;
             for (int m = 0; m < 3; m++) {
@@ -873,7 +1324,7 @@ static void solve_substep(Domain *d, Block *blocks, double dt, PerfState *ps,
                    d->rank, b->id, dbg_first[i], em[0], em[1], em[2]);
         }
         if (b->shadow) {
-            double e = block_shadow_error(b, d->workload == WORKLOAD_HEAT ? 1 : 2);
+            double e = block_shadow_error(b, d->workload != WORKLOAD_NAVIER ? 1 : 2);
             if (e >= 0.0) {
                 ps->err_sum += e; ps->err_samples++; if (e > ps->err_max) ps->err_max = e;
                 ps->err_k_sum[b->approx_kind] += e; ps->err_k_n[b->approx_kind] += 1.0;
@@ -996,9 +1447,14 @@ static double *final_fields(const Domain *d, Block *blocks, int rank, int size, 
 }
 
 static int run_validation(const char *which, int M, int base_n, double t_end, int rank, int size) {
-    int ghia = (strcmp(which, "ghia") == 0);
+    int ghia = (strcmp(which, "ghia") == 0), adv = (strcmp(which, "advdiff") == 0);
     Domain d;
-    domain_init(&d, M, base_n, 0, ghia ? WORKLOAD_NAVIER : WORKLOAD_HEAT, rank, size);
+    domain_init(&d, M, base_n, 0, ghia ? WORKLOAD_NAVIER : adv ? WORKLOAD_ADVDIFF : WORKLOAD_HEAT, rank, size);
+    /* advdiff (D-072): the Gaussian starts at (0.3, 0.3) and is carried by
+       (ADV_U, ADV_V); the exact solution of the PDE is the advected, diffused
+       Gaussian. First-order upwind adds numerical diffusion ~ |a| dx / 2, so
+       the error falls ~linearly with dx (checked at several grids). */
+    const double xc0 = adv ? 0.3 : 0.5, yc0 = adv ? 0.3 : 0.5;
     Block *blocks = calloc(MAX_LOCAL_BLOCKS, sizeof(Block));
     if (domain_create_blocks(&d, blocks, MAX_LOCAL_BLOCKS) < 0) { if (rank == 0) fprintf(stderr, "too many blocks per rank\n"); return 1; }
     const double s0 = 0.05;
@@ -1009,7 +1465,7 @@ static int run_validation(const char *which, int M, int base_n, double t_end, in
         if (!ghia) {                                     /* Gaussian, amplitude 1, centred */
             for (int j = 1; j <= b->n; j++) for (int q = 1; q <= b->n; q++) {
                 double x = (b->bx + (q - 0.5) / b->n) / M, y = (b->by + (j - 0.5) / b->n) / M;
-                FAT(b, 0, q, j) = exp(-((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)) / (2 * s0 * s0));
+                FAT(b, 0, q, j) = exp(-((x - xc0) * (x - xc0) + (y - yc0) * (y - yc0)) / (2 * s0 * s0));
             }
         }
     }
@@ -1059,16 +1515,18 @@ static int run_validation(const char *which, int M, int base_n, double t_end, in
     } else {
         double *T = gather_field(&d, blocks, 0, rank);
         if (rank == 0) {
-            double s2 = s0 * s0 + 2.0 * HEAT_KAPPA * t, num = 0, den = 0, mx = 0;
+            double kap = adv ? ADV_KAPPA : HEAT_KAPPA;
+            double s2 = s0 * s0 + 2.0 * kap * t, num = 0, den = 0, mx = 0;
+            double xc = xc0 + (adv ? ADV_U * t : 0.0), yc = yc0 + (adv ? ADV_V * t : 0.0);
             for (int j = 0; j < G; j++) for (int i = 0; i < G; i++) {
                 double x = (i + 0.5) / G, y = (j + 0.5) / G;
-                double ex = (s0 * s0 / s2) * exp(-((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)) / (2 * s2));
+                double ex = (s0 * s0 / s2) * exp(-((x - xc) * (x - xc) + (y - yc) * (y - yc)) / (2 * s2));
                 double e = T[(size_t)j * G + i] - ex;
                 num += e * e; den += ex * ex;
                 if (fabs(e) > mx) mx = fabs(e);
             }
-            printf("METRIC_VALIDATION: heat\nMETRIC_GRID: %d\nMETRIC_SIM_TIME: %.6f\nMETRIC_STEPS: %ld\nMETRIC_WALL_TIME: %.3f\n", G, t, steps, wall);
-            printf("METRIC_HEAT_L2_REL_ERR: %.6e\nMETRIC_HEAT_MAX_ABS_ERR: %.6e\n", sqrt(num / den), mx);
+            printf("METRIC_VALIDATION: %s\nMETRIC_GRID: %d\nMETRIC_SIM_TIME: %.6f\nMETRIC_STEPS: %ld\nMETRIC_WALL_TIME: %.3f\n", adv ? "advdiff" : "heat", G, t, steps, wall);
+            printf("METRIC_%s_L2_REL_ERR: %.6e\nMETRIC_%s_MAX_ABS_ERR: %.6e\n", adv ? "ADVDIFF" : "HEAT", sqrt(num / den), adv ? "ADVDIFF" : "HEAT", mx);
         }
         free(T);
     }
@@ -1112,7 +1570,8 @@ int main(int argc, char **argv) {
             for (int k = 0; k < 6; k++) if (!strcmp(m, balancer_names[k])) balancer = (enum Balancer)k;
         } else if (!strcmp(a, "--workload") && more) {
             const char *w = argv[++i];
-            workload = (!strcmp(w, "navier") || !strcmp(w, "navier-stokes") || !strcmp(w, "ns")) ? WORKLOAD_NAVIER : WORKLOAD_HEAT;
+            workload = (!strcmp(w, "navier") || !strcmp(w, "navier-stokes") || !strcmp(w, "ns")) ? WORKLOAD_NAVIER
+                     : (!strcmp(w, "advdiff") || !strcmp(w, "advection-diffusion")) ? WORKLOAD_ADVDIFF : WORKLOAD_HEAT;
         } else if (!strcmp(a, "--steps") && more) num_steps = atoi(argv[++i]);
         else if (!strcmp(a, "--substeps") && more) { substeps = atoi(argv[++i]); if (substeps < 1) substeps = 1; }
         else if (!strcmp(a, "--alpha") && more) alpha_override = atof(argv[++i]);
@@ -1131,15 +1590,28 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--noise-gate") && more) g_noise_k = atof(argv[++i]);
         else if (!strcmp(a, "--overlap") && more) g_overlap = atoi(argv[++i]) != 0;
         else if (!strcmp(a, "--aggregate") && more) g_halo_aggregate = atoi(argv[++i]) != 0;
+        else if (!strcmp(a, "--halo-compress") && more) {
+            const char *v = argv[++i];
+            g_halo_compress = !strcmp(v, "fp32") ? HALO_FP32 : (!strcmp(v, "q16") ? HALO_Q16 : HALO_RAW);
+        }
         else if (!strcmp(a, "--fused-collectives") && more) g_fused = atoi(argv[++i]) != 0;
         else if (!strcmp(a, "--learner") && more) {
             const char *v = argv[++i];
             g_learner = !strcmp(v, "ac") ? LEARNER_AC : (!strcmp(v, "model") ? LEARNER_MODEL : LEARNER_SELECT);
         }
+        else if (!strcmp(a, "--bound")) g_bound = 1;
+        else if (!strcmp(a, "--tolerance") && more) { g_tol = atof(argv[++i]); g_bound = 1; g_tol_off = 1; g_bound_tripped = 0; }
+        else if (!strcmp(a, "--tolerance-headroom") && more) { g_tol_head = atof(argv[++i]); if (g_tol_head <= 0.0) g_tol_head = 1.0; }
+        else if (!strcmp(a, "--placement") && more) g_placement_speed = !strcmp(argv[++i], "speed");
+        else if (!strcmp(a, "--carbon-fidelity") && more) {
+            if (!parse_cfid(argv[++i])) { fprintf(stderr, "--carbon-fidelity needs K_clean,K_mid,K_dirty\n"); MPI_Abort(MPI_COMM_WORLD, 4); }
+            g_cfid_on = 1; g_approx_kind = APPROX_AUTO;   /* coarse items, reserve and demotion of auto */
+        }
+        else if (!strcmp(a, "--bound-limit") && more) { g_bound_limit = atof(argv[++i]); g_bound = 1; }
         else if (!strcmp(a, "--plan-model") && more) g_plan_legacy = !strcmp(argv[++i], "legacy");
         else if (!strcmp(a, "--approx-kind") && more) {
             const char *v = argv[++i];
-            g_approx_kind = !strcmp(v, "fp32") ? APPROX_FP32 : (!strcmp(v, "auto") ? APPROX_AUTO : APPROX_COARSE);
+            g_approx_kind = !strcmp(v, "coarse") ? APPROX_COARSE : (!strcmp(v, "auto") ? APPROX_AUTO : APPROX_FP32);
         }
         else if (!strcmp(a, "--ref-out") && more) ref_out = argv[++i];
         else if (!strcmp(a, "--ref-in") && more) ref_in = argv[++i];
@@ -1150,13 +1622,33 @@ int main(int argc, char **argv) {
     }
     const char *ve = getenv("SLHLB_VERBOSE");
     g_verbose = (ve && atoi(ve) == 1);
+    const char *ha = getenv("SLHLB_HALO_ALL");              /* test hook (D-068): never on the cluster */
+    g_halo_all = (ha && atoi(ha) == 1);
+    /* Denormals (D-069): flushed to zero in hardware by default (MXCSR FTZ +
+       DAZ), the usual HPC setting: Navier's decaying far field makes them,
+       and they ran E-core kernels up to 4.4x slower. SLHLB_FTZ=0 restores
+       IEEE gradual underflow (runs before D-069). Diagnosis switches (D-068):
+       SLHLB_HALO_NOSNAP=1 no zero snap; SLHLB_DENORM_SAMPLE=1 count
+       denormals per block every 8 steps. */
+    const char *hn = getenv("SLHLB_HALO_NOSNAP");
+    g_halo_nosnap = (hn && atoi(hn) == 1);
+    const char *fz = getenv("SLHLB_FTZ");
+    int ftz = !(fz && atoi(fz) == 0);
+    g_ftz = ftz;
+#if defined(__SSE__) || defined(__x86_64__)
+    if (ftz) _mm_setcsr(_mm_getcsr() | 0x8040);
+#else
+    ftz = 0;
+#endif
+    const char *dsm = getenv("SLHLB_DENORM_SAMPLE");
+    int denorm_sample = (dsm && atoi(dsm) == 1);
     const char *sd = getenv("SLHLB_SHADOW_DEBUG");
     g_shadow_debug = (sd && atoi(sd) == 1);
 
     if (validate) {
         if (M <= 0) M = 4;
         int n = base_n_given ? base_n : 32;               /* default validation grid 128x128 */
-        double t_end = val_t_end > 0 ? val_t_end : (!strcmp(validate, "ghia") ? 25.0 : 0.002);
+        double t_end = val_t_end > 0 ? val_t_end : (!strcmp(validate, "ghia") ? 25.0 : !strcmp(validate, "advdiff") ? 0.2 : 0.002);
         int rc = run_validation(validate, M, n, t_end, rank, size);
         MPI_Finalize();
         return rc;
@@ -1174,15 +1666,26 @@ int main(int argc, char **argv) {
     Domain dom;
     domain_init(&dom, M, base_n, lmax, workload, rank, size);
     Block *blocks = calloc(MAX_LOCAL_BLOCKS, sizeof(Block));
-    if (domain_create_blocks(&dom, blocks, MAX_LOCAL_BLOCKS) < 0) {
+    double t_cal = MPI_Wtime();
+    double *place_w = g_placement_speed ? calibrate_speed(&dom, size) : NULL;   /* D-067 */
+    t_cal = g_placement_speed ? MPI_Wtime() - t_cal : 0.0;
+    if (domain_create_blocks_w(&dom, blocks, MAX_LOCAL_BLOCKS, place_w) < 0) {
         if (rank == 0) fprintf(stderr, "ERROR: more than %d blocks per rank\n", MAX_LOCAL_BLOCKS);
         MPI_Abort(MPI_COMM_WORLD, 2);
+    }
+    if (place_w && rank == 0) {
+        double wmin = 1e30, wmax = 0.0;
+        for (int r = 0; r < size; r++) { if (place_w[r] < wmin) wmin = place_w[r]; if (place_w[r] > wmax) wmax = place_w[r]; }
+        printf("  [placement] speed: slowest rank = %.2f x the fastest\n", wmax > 0.0 ? wmin / wmax : 0.0);
+        printf("PLACEMENT_WEIGHTS");
+        for (int r = 0; r < size; r++) printf(" %.3f", wmax > 0.0 ? place_w[r] / wmax : 0.0);
+        printf("\n");
     }
     for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) if (blocks[i].active) solver_init_block(&dom, &blocks[i]);
     domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, NULL);
     /* Characteristic scale for the error floor (D-038): lid speed for the
-       cavity; global RMS of the initial temperature for heat. */
-    if (workload == WORKLOAD_HEAT) {
+       cavity; global RMS of the initial temperature for heat / advdiff. */
+    if (workload != WORKLOAD_NAVIER) {
         double s2[2] = {0.0, 0.0}, g2[2];
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
             Block *b = &blocks[i];
@@ -1252,11 +1755,13 @@ int main(int argc, char **argv) {
     }
 
     RankInfo *info = malloc((size_t)size * sizeof(RankInfo));
-    double *bt = malloc((size_t)2 * dom.nb * sizeof(double));            /* block table (D-061) */
+    double *bt = malloc(((size_t)2 * dom.nb + 1 + BT_W * (size_t)dom.nb) * sizeof(double));   /* block table (D-061) + bound (D-065) */
     g_bt_cost = malloc((size_t)dom.nb * sizeof(double));
     g_bt_n = malloc((size_t)dom.nb * sizeof(int));
     g_bt_dom = &dom;
     g_free_blocks = calloc((size_t)size, sizeof(double));
+    g_eb = calloc((size_t)dom.nb, sizeof(double));                    /* D-065 */
+    g_eb_tab = calloc(1 + BT_W * (size_t)dom.nb, sizeof(double));
     g_err_kind[APPROX_COARSE] = 0.5 * err_limit;
     g_face_bytes = 8.0 * substeps * (workload == WORKLOAD_NAVIER ? 5.0 : 1.0);   /* (u,v,p) + (u,v) per substep */
     double *ext = malloc((size_t)size * EXT * sizeof(double));
@@ -1286,12 +1791,25 @@ int main(int argc, char **argv) {
             ps.apx_kind_steps[0] = ps.apx_kind_steps[1] = 0.0;
             ps.apx_kind_count[0] = ps.apx_kind_count[1] = ps.apx_kind_count[2] = 0;
             ps.carbon_held = 0;
+            ps.e_band[0] = ps.e_band[1] = ps.e_band[2] = 0.0; ps.cfid_conversions = 0;
             g_gated = 0;
             g_halo_messages = 0;
             ps.err_sum = ps.err_max = 0.0; ps.err_samples = 0;
             sstats.cells = sstats.residual_sum = 0.0;
             if (rapl_domains > 0) energy_reset(&meter);
             carbon_g = 0.0;
+        }
+
+        /* --- carbon-elastic fidelity for this step (D-066) */
+        if (g_cfid_on) {
+            double ci0 = carbon_at(&trace, trace_offset + step);
+            int band0 = (ci0 > trace.p75) ? 2 : (ci0 < trace.p25 ? 0 : 1);
+            g_knob = (g_cfid[band0] == CFID_FP64) ? APPROX_FP32 : g_cfid[band0];
+            apply_fidelity(&dom, blocks, g_cfid[band0], step, &ps);
+            /* coarsening / restoring changes block sizes: neighbours must know
+               them before the halo exchange (collective, every rank here) */
+            if (g_cfid[0] == APPROX_COARSE || g_cfid[1] == APPROX_COARSE || g_cfid[2] == APPROX_COARSE)
+                domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, NULL);
         }
 
         /* --- perturbation event (scenario input, decomposition-independent) */
@@ -1305,6 +1823,8 @@ int main(int argc, char **argv) {
                 solver_inject_event(&dom, &blocks[li]);
                 if (workload == WORKLOAD_HEAT) heat_injected += heat_total(&dom, &blocks[li]) - before;
                 block_sync32(&blocks[li]);
+                if (blocks[li].f32) blocks[li].bound_pending += 1.0;          /* D-065 */
+                blocks[li].bound_m_ok = 0;                                    /* new peak */
                 if (blocks[li].fine0) {          /* keep the saved fine reference in step (D-041) */
                     Block fb = blocks[li];
                     fb.f = blocks[li].fine0; fb.n = blocks[li].fine0_n;
@@ -1315,16 +1835,66 @@ int main(int argc, char **argv) {
 
         /* --- PDE sub-steps (measured per block) */
         double dt = solver_dt(&dom, max_res(&dom));
+        double bound_m_local = 0.0;                       /* D-065: max |field| at the step start */
+        if (g_bound)
+            for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+                Block *b = &blocks[i];
+                if (!b->active) continue;
+                b->solve_fp32 = (b->f32 != NULL); b->solve_n = b->n; b->bound_m = 0.0;
+                /* the max from the previous step's AMR pass still bounds every
+                   value: the max principle, and averaging / minmod prolongation
+                   create no new extrema (D-065) */
+                if (b->bound_m_ok) { b->bound_m = b->bound_m_next; if (b->bound_m > bound_m_local) bound_m_local = b->bound_m; continue; }
+                size_t fs = (size_t)FSTRIDE(b->n) * FSTRIDE(b->n);
+                for (int k = 0; k < b->nf; k++)
+                    for (int j = 1; j <= b->n; j++)
+                        for (int q = 1; q <= b->n; q++) {
+                            size_t o = k * fs + (size_t)j * FSTRIDE(b->n) + q;
+                            double v = fabs(b->f32 ? (double)b->f32[o] : b->f[o]);
+                            if (v > b->bound_m) b->bound_m = v;
+                        }
+                if (b->bound_m > bound_m_local) bound_m_local = b->bound_m;
+            }
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) block_time[i] = 0.0;
         double cells_before = sstats.cells;
         for (int s = 0; s < substeps; s++)
             solve_substep(&dom, blocks, dt, &ps, block_time,
                           s != 0 ? 0 : (step % SHADOW_INTERVAL_FP32 == 0 ? 3 : (step % SHADOW_INTERVAL == 0 ? 2 : 1)), &sstats);
         ps.cell_updates += sstats.cells - cells_before;
+        if (denorm_sample && step >= WARMUP_STEPS) {
+            for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+                Block *b = &blocks[i];
+                if (!b->active) continue;
+                b->diag_kt += block_time[i];
+                b->diag_cells += (double)b->n * b->n * substeps;
+                if (step % 8 != 0) continue;
+                int n = b->n;
+                size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+                double di = 0.0, dg = 0.0;
+                for (int k = 0; k < b->nf; k++)
+                    for (int j = 0; j <= n + 1; j++)
+                        for (int q = 0; q <= n + 1; q++) {
+                            size_t o = k * fs + (size_t)j * FSTRIDE(n) + q;
+                            double v = fabs(b->f32 ? (double)b->f32[o] : b->f[o]);
+                            int dn = b->f32 ? (v > 0.0 && v < 1.1754943508222875e-38) : (v > 0.0 && v < 2.2250738585072014e-308);
+                            if (!dn) continue;
+                            if (j == 0 || q == 0 || j == n + 1 || q == n + 1) dg += 1.0; else di += 1.0;
+                        }
+                if (di > b->diag_dn_int) b->diag_dn_int = di;
+                if (dg > b->diag_dn_gh) b->diag_dn_gh = dg;
+            }
+        }
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
             if (!blocks[i].active) continue;
             ps.compute_time += block_time[i];
             Block *bb = &blocks[i];
+            /* measured effective cost ratio of approximated blocks (D-063):
+               (kernel + shadow/probe time) / FP64 full cost before approximating */
+            if (bb->approx && bb->cost_full > 0.0) {
+                double r = (block_time[i] + bb->shadow_t + bb->amr_t) / bb->cost_full;
+                if (r < 4.0) { ps.eff_k_sum[bb->approx_kind] += r; ps.eff_k_n[bb->approx_kind] += 1.0; }
+            }
+            bb->shadow_t = 0.0;
             if (bb->cost_ema > 0.0) {
                 double dv = block_time[i] - bb->cost_ema;           /* deviation from the previous mean */
                 bb->cost_var = (1.0 - COST_VAR_BETA) * (bb->cost_var + COST_VAR_BETA * dv * dv);
@@ -1338,16 +1908,31 @@ int main(int argc, char **argv) {
         /* --- AMR on measured gradients (coarse-approximated blocks keep their
                level; FP32 blocks refine and coarsen as full ones, D-060) */
         double thr = solver_refine_threshold(&dom);
+        g_steps_left = num_steps - step;
+        g_steps_left_now = num_steps - step;
+        int refined_ids[MAX_LOCAL_BLOCKS], nref = 0;
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
             Block *b = &blocks[i];
-            if (!b->active || (b->approx && b->approx_kind != APPROX_FP32)) continue;
-            double ind = solver_indicator(&dom, b);
+            if (!b->active) continue;
+            b->amr_t = 0.0;                              /* coarse blocks skip the indicator */
+            if (b->approx && b->approx_kind != APPROX_FP32) { b->bound_m_ok = 0; continue; }
+            double ta = MPI_Wtime();                     /* indicator time per block (D-063) */
+            double ind, mabs = 0.0;
+            if (g_bound) {                               /* max |field| in the same pass (D-065) */
+                ind = solver_indicator_max(&dom, b, &mabs);
+                b->bound_m_next = mabs * (1.0 + 4.0 * 5.9604644775390625e-8);   /* + FP32 rounding */
+                b->bound_m_ok = 1;
+            } else ind = solver_indicator(&dom, b);
+            b->amr_t = MPI_Wtime() - ta;
+            b->amr_ema = b->amr_ema > 0.0 ? 0.5 * b->amr_ema + 0.5 * b->amr_t : b->amr_t;
             int old_n = b->n;
-            if (ind > thr && b->level < dom.lmax) b->level++;
+            if (ind > thr && b->level < dom.lmax) { b->level++; refined_ids[nref++] = b->id; }
             else if (ind < thr / 8.0 && b->level > 0) b->level--;
             else continue;
+            g_amr_hash += 1000003ULL * (unsigned long long)(step + 1) + 131ULL * (unsigned long long)b->id + (unsigned long long)b->level;
             block_apply_resolution(&dom, b);
             b->cost_ema *= ((double)b->n * b->n) / ((double)old_n * old_n);   /* until re-measured */
+            b->cost_full *= ((double)b->n * b->n) / ((double)old_n * old_n);
         }
 
         /* --- accumulated-error budget (D-046): every step a block is coarse it
@@ -1363,6 +1948,16 @@ int main(int argc, char **argv) {
                blocks may START an approximation (pick_costliest), so a drifting
                intensity does not make blocks flip between coarse and fine. */
             double cap = err_budget * (ps.carbon_budget ? BUDGET_FACTOR_DIRTY : 1.0);
+            /* auto (D-063): a coarse block goes back to FP32, not FP64, as soon as
+               its next coarse step would eat into the reserve that keeps it in
+               FP32 to the end of the run within the budget */
+            double reserve = g_err_kind[APPROX_FP32] * (num_steps - step);
+            if (g_approx_kind == APPROX_AUTO && b->approx_kind == APPROX_COARSE && err_budget > 0.0
+                && g_ablation != ABL_NOGUARD && b->err_acc + b->err_last > cap - reserve && b->err_acc <= cap) {
+                demote_to_fp32(&dom, b);
+                ps.demotions++;
+                continue;
+            }
             if (err_budget > 0.0 && g_ablation != ABL_NOGUARD && b->err_acc > cap) {
                 b->approx = 0; b->err_measured = 0;                      /* budget spent for now */
                 block_apply_resolution(&dom, b);
@@ -1378,8 +1973,13 @@ int main(int argc, char **argv) {
             for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
                 Block *b = &blocks[i];
                 if (!b->active || !b->approx || !b->err_measured || b->err_last <= err_limit) continue;
-                b->approx = 0; b->err_measured = 0;
                 b->approx_ban_until = step + APPROX_BAN_STEPS;
+                if (g_approx_kind == APPROX_AUTO && b->approx_kind == APPROX_COARSE) {   /* D-063 */
+                    demote_to_fp32(&dom, b);
+                    ps.demotions++;
+                    continue;
+                }
+                b->approx = 0; b->err_measured = 0;
                 block_apply_resolution(&dom, b);
                 b->cost_ema /= approx_ratio(b->approx_kind);             /* until re-measured */
                 ps.approx_reverts++;
@@ -1388,6 +1988,32 @@ int main(int argc, char **argv) {
         /* --- measured error of approximate blocks this step (rank 0) */
         double now = MPI_Wtime(), cycle_t = now - cycle_mark;
         cycle_mark = now;
+
+        /* --- error bound bookkeeping (D-065): one Allreduce of the block table */
+        int bt_reduce = (balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_plan_legacy;
+        if (g_bound) {
+            size_t tl = 1 + BT_W * (size_t)dom.nb;
+            memset(g_eb_tab, 0, tl * sizeof(double));
+            g_eb_tab[0] = bound_m_local;
+            for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+                Block *b = &blocks[i];
+                if (!b->active) continue;
+                double *e = g_eb_tab + 1 + BT_W * (size_t)b->id;
+                e[0] = b->solve_fp32 ? 1.0 : 0.0;
+                bound_scheme(&dom, b->solve_n > 0 ? b->solve_n : b->n, dt, &e[1], &e[5], &e[6]);
+                e[3] = b->bound_pending;
+                e[4] = b->bound_m;
+                e[7] = b->ghost_err;
+                b->bound_pending = 0.0;
+                b->ghost_err = 0.0;
+                if (b->approx && b->approx_kind == APPROX_COARSE) g_bound_coarse = 1;
+            }
+            for (int q = 0; q < nref; q++) g_eb_tab[1 + BT_W * (size_t)refined_ids[q] + 2] = 1.0;
+            g_eb_tab[0] = 0.0;                    /* every entry has one owner: SUM = MAX */
+            /* with SL-HLB the table rides on the block-table Allreduce below */
+            if (!bt_reduce) bound_reduce_update(&dom, dt, substeps, workload == WORKLOAD_HEAT, step, NULL, 0);
+        }
+        if (g_bound && !bt_reduce) bound_guard(&dom, blocks, step);
 
         tm_mark(TM_GATHER);
         /* --- measured per-rank load */
@@ -1411,7 +2037,8 @@ int main(int argc, char **argv) {
         if (g_fused) {
             double my[EXT] = {mine.load, mine.nblocks, mine.bytes, mine.max_n,
                               ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv, mine.tpc,
-                              ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1], free_blocks};
+                              ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1], free_blocks,
+                              ps.eff_k_sum[0], ps.eff_k_n[0], ps.eff_k_sum[1], ps.eff_k_n[1]};
             MPI_Allgather(my, EXT, MPI_DOUBLE, ext, EXT, MPI_DOUBLE, MPI_COMM_WORLD);
             double es = 0.0, en = 0.0;
             gathered_migrations = 0;
@@ -1428,7 +2055,23 @@ int main(int argc, char **argv) {
             }
             g_err_kind[APPROX_COARSE] = ks[1] > 0 ? ks[0] / ks[1] : 0.5 * ps.err_limit;   /* prior: half the limit */
             g_err_kind[APPROX_FP32] = ks[3] > 0 ? ks[2] / ks[3] : ERR_PRIOR_FP32;
+            double rs[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int r = 0; r < size; r++) for (int q = 0; q < 4; q++) rs[q] += ext[r * EXT + 17 + q];
+            g_eff[APPROX_COARSE] = rs[1] >= EFF_MIN_SAMPLES ? rs[0] / rs[1] : EFF_RATIO_COARSE;
+            g_eff[APPROX_FP32] = rs[3] >= EFF_MIN_SAMPLES ? rs[2] / rs[3] : EFF_RATIO_FP32;
             cycle_t = ext[7];              /* rank 0's cycle time: identical alpha on every rank */
+            if (g_approx_kind == APPROX_AUTO && !g_cfid_on && step >= WARMUP_STEPS) {      /* knob epochs (D-064) */
+                double eq = 0.0;
+                for (int r = 0; r < size; r++) eq += ext[r * EXT + 10];
+                int pos = (step - WARMUP_STEPS) % KNOB_EPOCH;
+                if (pos >= KNOB_SKIP && eq > 0.0) { g_ep_sum += cycle_t / eq; g_ep_n++; }
+                if (pos == KNOB_EPOCH - 1) {
+                    if (g_ep_n > 0) { g_knob_sum[g_knob] += g_ep_sum / g_ep_n; g_knob_n[g_knob]++; }
+                    g_ep_sum = 0.0; g_ep_n = 0; g_ep_index++;
+                    int nk = next_knob(g_ep_index);
+                    if (nk != g_knob) { g_knob = nk; convert_to_knob(&dom, blocks, &ps); }
+                }
+            }
         } else {
             double el[2] = {ps.err_sum, (double)ps.err_samples}, eg[2] = {0, 0};
             MPI_Reduce(el, eg, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -1443,7 +2086,7 @@ int main(int argc, char **argv) {
         for (int r = 0; r < size; r++) g_load_var[r] = info[r].load_var;   /* measured timing noise (D-053) */
 
         /* Approximate blocks return to full resolution once the rank is no longer hot. */
-        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && pressures[rank] < avg_p * 0.9)
+        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_cfid_on && pressures[rank] < avg_p * 0.9)
             for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
                 if (blocks[i].active && blocks[i].approx) { blocks[i].approx = 0; blocks[i].err_measured = 0; block_apply_resolution(&dom, &blocks[i]); }
 
@@ -1457,7 +2100,11 @@ int main(int argc, char **argv) {
         g_budget_now = (err_budget > 0.0 && g_ablation != ABL_NOGUARD) ? err_budget * ps.budget_factor : 0.0;
         if (step >= WARMUP_STEPS) {
             ci_sum += ci; ci_steps++;
-            if (rapl_domains > 0) carbon_g += energy_sample(&meter) * ci / 3.6e6;
+            if (rapl_domains > 0) {
+                double ej = energy_sample(&meter);
+                carbon_g += ej * ci / 3.6e6;
+                ps.e_band[ps.carbon_band] += ej;           /* D-066 */
+            }
         }
 
         /* --- online learning (hybrid-ai, master node) */
@@ -1506,7 +2153,14 @@ int main(int argc, char **argv) {
                 bt[b->id] = (b->locked_until > step) ? -c : c;
                 bt[dom.nb + b->id] = b->n;
             }
-            MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            if (g_bound) {                                /* + the bound table (D-065) */
+                size_t tl = 1 + BT_W * (size_t)dom.nb;
+                memcpy(bt + 2 * dom.nb, g_eb_tab, tl * sizeof(double));
+                MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb + (int)tl, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                bound_reduce_update(&dom, dt, substeps, workload == WORKLOAD_HEAT, step, bt + 2 * dom.nb, 1);
+                bound_guard(&dom, blocks, step);
+            } else
+                MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
             for (int id = 0; id < dom.nb; id++) { g_bt_cost[id] = bt[id]; g_bt_n[id] = (int)bt[dom.nb + id]; }
         }
 
@@ -1683,6 +2337,8 @@ int main(int argc, char **argv) {
             migrate_block(blocks, plan[k].src, plan[k].dest, idx, step, &ps, rank);
         }
         int applied = 0;
+        if (approx_src >= 0 && g_bound_tripped >= 0) approx_src = -1;   /* bound guard (D-065) */
+        if (g_cfid_on) approx_src = -1;                                 /* fidelity is global (D-066) */
         if (approx_src >= 0) {
             if (rank == approx_src) {
                 int kind = g_approx_kind, upgrade = 0, idx;
@@ -1691,17 +2347,14 @@ int main(int argc, char **argv) {
                 int coarse = (kind == APPROX_COARSE);
                 if (idx >= 0 && (!coarse || (block_req_n(&dom, &blocks[idx]) / 2) >= 4)) {
                     Block *ab = &blocks[idx];
-                    double before = ab->approx ? approx_ratio(ab->approx_kind) : 1.0;   /* cost now / full cost */
-                    if (coarse) {
-                        block_sync64(ab);                                  /* upgrade: FP32 data is current */
-                        size_t cnt = (size_t)ab->nf * FSTRIDE(ab->n) * FSTRIDE(ab->n);
-                        free(ab->fine0);
-                        ab->fine0 = malloc(cnt * sizeof(double));       /* exact first-step reference */
-                        if (ab->fine0) { memcpy(ab->fine0, ab->f, cnt * sizeof(double)); ab->fine0_n = ab->n; }
+                    if (coarse) make_coarse(&dom, ab);
+                    else {
+                        double before = ab->approx ? approx_ratio(ab->approx_kind) : 1.0;   /* cost now / full cost */
+                        if (!ab->approx) { ab->cost_full = ab->cost_ema + ab->amr_ema; ab->err_probe = -1.0; }   /* D-063 */
+                        ab->approx = 1; ab->approx_kind = kind; ab->err_measured = 0;
+                        block_apply_resolution(&dom, ab);
+                        ab->cost_ema *= approx_ratio(kind) / before;               /* until re-measured */
                     }
-                    ab->approx = 1; ab->approx_kind = kind; ab->err_measured = 0;
-                    block_apply_resolution(&dom, ab);
-                    blocks[idx].cost_ema *= approx_ratio(kind) / before;     /* until re-measured */
                     ps.apx_kind_count[upgrade ? 2 : kind]++;
                     applied = 1;
                 }
@@ -1730,6 +2383,16 @@ int main(int argc, char **argv) {
 
     double wall_time = MPI_Wtime() - wall_start;
     tm_mark(TM_LOOP);
+    if (denorm_sample) {                           /* one line per block (D-068 diagnosis) */
+        for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+            const Block *b = &blocks[i];
+            if (!b->active || b->diag_cells <= 0.0) continue;
+            printf("BLOCKTAB rank %d node %d block %d n %d ns_per_cell %.3f denorm_int %.0f denorm_ghost %.0f\n",
+                   rank, node_of[rank], b->id, b->n, 1e9 * b->diag_kt / b->diag_cells, b->diag_dn_int, b->diag_dn_gh);
+        }
+        fflush(stdout);
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
 
     /* per-rank breakdown (D-061 diagnosis): phase timers, compute, comm,
        cell updates, blocks, time per cell, node, emulated slowdown */
@@ -1766,6 +2429,21 @@ int main(int argc, char **argv) {
     domain_exchange(&dom, blocks, MAX_LOCAL_BLOCKS, dom.nf, 0);
     double div_s = 0.0, div_c = 0.0, heat_now = 0.0;
     int max_level = 0, refined = 0;
+    /* denormal values in the final fields (D-068 diagnosis: they slow the
+       kernels down, E-cores most) */
+    double denorm_l = 0.0, denorm_g = 0.0;
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        const Block *b = &blocks[i];
+        if (!b->active) continue;
+        size_t fs = (size_t)FSTRIDE(b->n) * FSTRIDE(b->n);
+        for (int k = 0; k < b->nf; k++)
+            for (int j = 1; j <= b->n; j++)
+                for (int q = 1; q <= b->n; q++) {
+                    double v = fabs(b->f[k * fs + (size_t)j * FSTRIDE(b->n) + q]);
+                    if (v > 0.0 && v < 2.2250738585072014e-308) denorm_l += 1.0;
+                }
+    }
+    MPI_Reduce(&denorm_l, &denorm_g, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
         if (!blocks[i].active) continue;
         if (workload == WORKLOAD_NAVIER) ns_divergence(&dom, &blocks[i], &div_s, &div_c);
@@ -1782,9 +2460,15 @@ int main(int argc, char **argv) {
                         div_s, div_c, heat_now, heat_initial, heat_injected};
     double glob_d[16];
     MPI_Reduce(loc_d, glob_d, 16, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    double kind_l[9] = {ps.apx_kind_steps[0], ps.apx_kind_steps[1], ps.apx_kind_count[0], ps.apx_kind_count[1],
-                        ps.apx_kind_count[2], ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1]}, kind_g[9];
-    MPI_Reduce(kind_l, kind_g, 9, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double kind_l[20] = {ps.apx_kind_steps[0], ps.apx_kind_steps[1], ps.apx_kind_count[0], ps.apx_kind_count[1],
+                         ps.apx_kind_count[2], ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1],
+                         ps.eff_k_sum[0], ps.eff_k_n[0], ps.eff_k_sum[1], ps.eff_k_n[1], (double)ps.probes,
+                         (double)ps.demotions, (double)ps.knob_conversions, (double)ps.cfid_conversions,
+                         ps.e_band[0], ps.e_band[1], ps.e_band[2]}, kind_g[20];
+    MPI_Reduce(kind_l, kind_g, 20, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double hc_l[2] = {g_halo_comp_errmax, g_halo_raw_bytes}, hc_g[2] = {0.0, 0.0};
+    MPI_Reduce(&hc_l[0], &hc_g[0], 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&hc_l[1], &hc_g[1], 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     double emax = 0.0;
     MPI_Reduce(&ps.err_max, &emax, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     double lim_loc[3] = {(double)ps.approx_reverts, ps.err_over_limit, (double)ps.budget_restores}, lim_glob[3];
@@ -1810,7 +2494,9 @@ int main(int argc, char **argv) {
 
     /* End-to-end accuracy against a full-resolution reference run (D-044). */
     const char *ref_status = "none";
-    double fin_l2 = 0.0, fin_linf = 0.0;
+    double fin_l2 = 0.0, fin_linf = 0.0, fin_rmax = 0.0;
+    unsigned long long amr_hash_g = 0;
+    MPI_Reduce(&g_amr_hash, &amr_hash_g, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if (ref_out || ref_in) {
         int c = base_n / 2 < 4 ? 4 : base_n / 2, nfc = (workload == WORKLOAD_NAVIER) ? 2 : 1;
         double *g = final_fields(&dom, blocks, rank, size, c, nfc);
@@ -1840,6 +2526,7 @@ int main(int argc, char **argv) {
                     }
                     fin_l2 = den > 0.0 ? sqrt(num / den) : 0.0;
                     fin_linf = rmax > 0.0 ? dmax / rmax : 0.0;
+                    fin_rmax = rmax;
                     ref_status = "ok";
                 }
                 if (f) fclose(f);
@@ -1877,6 +2564,32 @@ int main(int argc, char **argv) {
         printf("METRIC_APPROX_N_UPGRADE: %.0f\n", kind_g[4]);
         printf("METRIC_ERR_COARSE_MEAN: %.3e\n", kind_g[6] > 0 ? kind_g[5] / kind_g[6] : 0.0);
         printf("METRIC_ERR_FP32_MEAN: %.3e\n", kind_g[8] > 0 ? kind_g[7] / kind_g[8] : 0.0);
+        printf("METRIC_EFF_RATIO_COARSE: %.3f\n", kind_g[10] > 0 ? kind_g[9] / kind_g[10] : 0.0);
+        printf("METRIC_EFF_RATIO_FP32: %.3f\n", kind_g[12] > 0 ? kind_g[11] / kind_g[12] : 0.0);
+        printf("METRIC_COARSE_PROBES: %.0f\n", kind_g[13]);
+        printf("METRIC_APPROX_DEMOTIONS: %.0f\n", kind_g[14]);
+        printf("METRIC_DENORMALS_FINAL: %.0f\n", denorm_g);
+        printf("METRIC_FTZ: %d\n", ftz);
+        printf("METRIC_CALIBRATION_S: %.4f\n", t_cal);
+        printf("METRIC_HALO_NOSNAP: %d\n", g_halo_nosnap);
+        printf("METRIC_HALO_COMPRESS: %s\n", g_halo_compress == HALO_FP32 ? "fp32" : (g_halo_compress == HALO_Q16 ? "q16" : "off"));
+        printf("METRIC_HALO_COMPRESS_ERRMAX: %.3e\n", hc_g[0]);
+        printf("METRIC_HALO_RAW_BYTES: %.0f\n", hc_g[1]);
+        printf("METRIC_PLACEMENT: %s\n", !g_placement_speed ? "even" : (g_place_uniform ? "speed->even (equal cores)" : "speed"));
+        printf("METRIC_CARBON_FIDELITY: %s\n", g_cfid_on ? "on" : "off");
+        if (g_cfid_on) printf("METRIC_CARBON_FIDELITY_KNOBS: %s,%s,%s\n", cfid_name(g_cfid[0]), cfid_name(g_cfid[1]), cfid_name(g_cfid[2]));
+        printf("METRIC_CFID_CONVERSIONS: %.0f\n", kind_g[16]);
+        printf("METRIC_ENERGY_J_CLEAN: %.3f\n", kind_g[17]);
+        printf("METRIC_ENERGY_J_MID: %.3f\n", kind_g[18]);
+        printf("METRIC_ENERGY_J_DIRTY: %.3f\n", kind_g[19]);
+        if (g_approx_kind == APPROX_AUTO) {
+            printf("METRIC_KNOB_EPOCHS_FP32: %d\n", g_knob_n[APPROX_FP32]);
+            printf("METRIC_KNOB_EPOCHS_COARSE: %d\n", g_knob_n[APPROX_COARSE]);
+            printf("METRIC_KNOB_SCORE_FP32: %.4f\n", g_knob_n[APPROX_FP32] ? 1e9 * g_knob_sum[APPROX_FP32] / g_knob_n[APPROX_FP32] : 0.0);
+            printf("METRIC_KNOB_SCORE_COARSE: %.4f\n", g_knob_n[APPROX_COARSE] ? 1e9 * g_knob_sum[APPROX_COARSE] / g_knob_n[APPROX_COARSE] : 0.0);
+            printf("METRIC_KNOB_LAST: %s\n", approx_kind_names[g_knob]);
+            printf("METRIC_KNOB_CONVERSIONS: %.0f\n", kind_g[15]);
+        }
         printf("METRIC_PLAN_MODEL: %s\n", g_plan_legacy ? "legacy" : "blocks");
         printf("METRIC_ERROR_BUDGET: %.4f\n", err_budget);
         printf("METRIC_BUDGET_RESTORES: %.0f\n", lim_glob[2]);
@@ -1964,6 +2677,30 @@ int main(int argc, char **argv) {
         if (!strcmp(ref_status, "ok")) {
             printf("METRIC_FINAL_L2_ERR: %.6e\n", fin_l2);
             printf("METRIC_FINAL_LINF_ERR: %.6e\n", fin_linf);
+        }
+        printf("METRIC_AMR_HASH: %016llx\n", amr_hash_g);
+        if (g_bound) {
+            double bmax = 0.0;
+            for (int id = 0; id < dom.nb; id++) if (g_eb[id] > bmax) bmax = g_eb[id];
+            int valid = (workload != WORKLOAD_NAVIER) && !g_bound_coarse && !g_bound_rmax_bad;
+            printf("METRIC_BOUND_VALID: %d\n", valid);
+            printf("METRIC_BOUND_ABS: %.6e\n", bmax);
+            printf("METRIC_BOUND_M0: %.6e\n", g_bound_M0);
+            printf("METRIC_BOUND_MMAX: %.6e\n", g_bound_Mmax);
+            printf("METRIC_BOUND_LIMIT: %.3e\n", g_bound_limit);
+            printf("METRIC_BOUND_TRIPPED_STEP: %d\n", g_bound_tripped);
+            if (g_tol > 0.0) {
+                printf("METRIC_TOLERANCE: %.3e\nMETRIC_TOL_HEADROOM: %.2f\n", g_tol, g_tol_head);
+                printf("METRIC_TOL_BOUND_REL_M0: %.6e\n", g_bound_M0 > 0.0 ? bmax / g_bound_M0 : 0.0);
+                printf("METRIC_TOL_MET: %d\n", (g_bound_M0 > 0.0 && bmax / g_bound_M0 <= g_tol) ? 1 : 0);
+                printf("METRIC_TOL_D32_REL: %.6e\n", g_bound_M0 > 0.0 ? g_tol_d32 / g_bound_M0 : 0.0);
+                printf("METRIC_TOL_FP32_ON_STEP: %d\nMETRIC_TOL_SWITCHES: %d\n", g_tol_first_on, g_tol_switches);
+                printf("METRIC_TOL_AMP_LOG: %.4f\n", g_tol_amp_log);
+            }
+            if (!strcmp(ref_status, "ok") && fin_rmax > 0.0) {
+                printf("METRIC_BOUND_REL: %.6e\n", bmax / fin_rmax);
+                printf("METRIC_BOUND_HOLDS: %d\n", fin_linf <= bmax / fin_rmax ? 1 : 0);
+            }
         }
         fflush(stdout);
     }

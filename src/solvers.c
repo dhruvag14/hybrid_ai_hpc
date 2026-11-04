@@ -14,6 +14,8 @@ double solver_dt(const Domain *d, int n_max) {
     double dx = cell_dx(d, n_max);
     if (d->workload == WORKLOAD_HEAT)
         return 0.2 * dx * dx / HEAT_KAPPA;                 /* FTCS limit 0.25 */
+    if (d->workload == WORKLOAD_ADVDIFF)                   /* 4r + cx + cy = 0.8 (D-072) */
+        return 0.8 / (4.0 * ADV_KAPPA / (dx * dx) + (ADV_U + ADV_V) / dx);
     double dt_ac = dx / (1.0 + NS_C);                      /* acoustic CFL    */
     double dt_visc = dx * dx / (4.0 * NS_NU);              /* diffusion       */
     return 0.4 * (dt_ac < dt_visc ? dt_ac : dt_visc);
@@ -57,6 +59,11 @@ double solver_dt(const Domain *d, int n_max) {
         real lap = AT(T, n, i - 1, j) + AT(T, n, i + 1, j) + AT(T, n, i, j - 1) + AT(T, n, i, j + 1) - (real)4 * c; \
         out[OUT(j) + ((i) - 1)] = c + r * lap;                                                        \
     } while (0)
+#define ADV_CELL(i, j) do {                                                                           \
+        real c = AT(T, n, i, j);                                                                      \
+        real lap = AT(T, n, i - 1, j) + AT(T, n, i + 1, j) + AT(T, n, i, j - 1) + AT(T, n, i, j + 1) - (real)4 * c; \
+        out[OUT(j) + ((i) - 1)] = c + r * lap - cx * (c - AT(T, n, i - 1, j)) - cy * (c - AT(T, n, i, j - 1)); \
+    } while (0)
 #define NSV_CELL(i, j) do {                                                                           \
         real uc = AT(u, n, i, j), vc = AT(v, n, i, j);                                                   \
         real ux = (AT(u, n, i + 1, j) - AT(u, n, i - 1, j)) * i2dx;                                      \
@@ -87,6 +94,9 @@ double solver_dt(const Domain *d, int n_max) {
 #define DEFINE_KERNELS(R, SFX)                                                                   \
 static void heat_##SFX(const R *restrict T, R *restrict out, int n, R r, int part) {                 \
     typedef R real; CELL_LOOP(n, part, HEAT_CELL);                                                                    \
+}                                                                                                     \
+static void adv_##SFX(const R *restrict T, R *restrict out, int n, R r, R cx, R cy, int part) {     \
+    typedef R real; CELL_LOOP(n, part, ADV_CELL);                                                     \
 }                                                                                                     \
 static double nsv_##SFX(const R *restrict u, const R *restrict v, const R *restrict p,               \
                         R *restrict nu_, R *restrict nv_, int n, R dt, R i2dx, R idx2, int part) {    \
@@ -144,6 +154,42 @@ void heat_update_part(const Domain *d, Block *b, double dt, SolverStats *st, dou
         put_d(b->f, out, n);
     }
     if (st) st->cells += (double)n * n;
+}
+
+void solver_adv_coeffs(const Domain *d, int n, double dt, double *r, double *cx, double *cy) {
+    double dx = cell_dx(d, n);
+    *r = ADV_KAPPA * dt / (dx * dx);
+    *cx = ADV_U * dt / dx;
+    *cy = ADV_V * dt / dx;
+}
+
+void adv_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part) {
+    int n = b->n;
+    double r, cx, cy;
+    solver_adv_coeffs(d, n, dt, &r, &cx, &cy);
+    if (b->f32) {
+        if (part != PART_INTERIOR) ghosts_to32(b);
+        adv_f(b->f32, (float *)out, n, (float)r, (float)cx, (float)cy, part);
+        if (part == PART_INTERIOR) return;
+        put_f(b->f32, (float *)out, n);
+        ring_to64(b, 0);
+    } else {
+        adv_d(b->f, out, n, r, cx, cy, part);
+        if (part == PART_INTERIOR) return;
+        put_d(b->f, out, n);
+    }
+    if (st) st->cells += (double)n * n;
+}
+
+void adv_update(const Domain *d, Block *b, double dt, SolverStats *st) {
+    double *out = malloc(solver_scratch(b) * sizeof(double));
+    adv_update_part(d, b, dt, st, out, PART_ALL);
+    free(out);
+}
+
+void scalar_update(const Domain *d, Block *b, double dt, SolverStats *st) {
+    if (d->workload == WORKLOAD_ADVDIFF) adv_update(d, b, dt, st);
+    else heat_update(d, b, dt, st);
 }
 
 void heat_update(const Domain *d, Block *b, double dt, SolverStats *st) {
@@ -232,8 +278,8 @@ void solver_inject_event(const Domain *d, Block *b) {
         for (int i = 1; i <= b->n; i++) {
             double x, y; cell_xy(d, b, i, j, &x, &y);
             double rx = x - xc, ry = y - yc;
-            if (d->workload == WORKLOAD_HEAT) {
-                double s = H / 12.0;               /* heat blob, +500 peak */
+            if (d->workload != WORKLOAD_NAVIER) {  /* scalar: blob, +500 peak */
+                double s = H / 12.0;
                 FAT(b, 0, i, j) += 500.0 * exp(-(rx * rx + ry * ry) / (2.0 * s * s));
             } else {
                 /* Divergence-free Gaussian vortex, peak speed 0.5 at r = sigma. */
@@ -247,7 +293,7 @@ void solver_inject_event(const Domain *d, Block *b) {
 }
 
 double solver_refine_threshold(const Domain *d) {
-    return (d->workload == WORKLOAD_HEAT) ? 2.0 : 0.05;
+    return (d->workload != WORKLOAD_NAVIER) ? 2.0 : 0.05;
 }
 
 /* Max undivided difference of field data F (any precision, stride n+2). */
@@ -261,8 +307,26 @@ double solver_refine_threshold(const Domain *d) {
                 if (j < n) { double g = fabs(F[q + FSTRIDE(n)] - c); if (g > mx) mx = g; } \
             }
 
+double solver_indicator_max(const Domain *d, const Block *b, double *maxabs) {
+    int n = b->n, nk = (d->workload != WORKLOAD_NAVIER) ? 1 : 2;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+    double mx = 0.0, ma = 0.0;
+    for (int k = 0; k < b->nf; k++)
+        for (int j = 1; j <= n; j++)
+            for (int i = 1; i <= n; i++) {
+                size_t q = k * fs + (size_t)j * FSTRIDE(n) + i;
+                double c = b->f32 ? (double)b->f32[q] : b->f[q];
+                if (fabs(c) > ma) ma = fabs(c);
+                if (k >= nk) continue;
+                if (i < n) { double g = fabs((b->f32 ? (double)b->f32[q + 1] : b->f[q + 1]) - c); if (g > mx) mx = g; }
+                if (j < n) { double g = fabs((b->f32 ? (double)b->f32[q + FSTRIDE(n)] : b->f[q + FSTRIDE(n)]) - c); if (g > mx) mx = g; }
+            }
+    *maxabs = ma;
+    return mx;
+}
+
 double solver_indicator(const Domain *d, const Block *b) {
-    int n = b->n, nk = (d->workload == WORKLOAD_HEAT) ? 1 : 2;
+    int n = b->n, nk = (d->workload != WORKLOAD_NAVIER) ? 1 : 2;
     size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
     double mx = 0.0;
     if (b->f32) { INDICATOR(b->f32) }          /* FP32 block (D-060): its current data */

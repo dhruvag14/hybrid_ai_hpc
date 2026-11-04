@@ -1,0 +1,614 @@
+% "Fidelity as a resource" paper draft (phase 8, D-071).
+% Build (in paper/): pdflatex fidelity_paper && pdflatex fidelity_paper
+% Every number in the text, tables and figures is generated from the measured
+% data in paper/data/ by scripts/make_fidelity_figures.py; do not type numbers.
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\graphicspath{{figures/}}
+\input{generated/fid_numbers.tex}
+\newtheorem{theorem}{Theorem}
+
+\begin{document}
+
+\title{Fidelity as a Resource: Precision-Elastic,\\ Carbon-Aware Execution of AMR
+Simulations with a Guaranteed Error Bound on Heterogeneous Commodity Clusters}
+
+% Author list and affiliation confirmed by the authors on 2026-11-04;
+% venue not yet chosen.
+\author{\IEEEauthorblockN{Dhruv Agrawal, Chitranshu Ajmera, Dhanya S Yalwar, Nishit Das}
+\IEEEauthorblockA{Dept. of AI \& ML, Ramaiah Institute of Technology, Bengaluru, India}}
+
+\maketitle
+
+\begin{abstract}
+Load balancers for adaptive mesh refinement (AMR) treat the numerical
+fidelity of a simulation as fixed and move work between processes. On
+commodity clusters, with slow interconnects, memory-bound kernels and hybrid
+processors whose efficiency cores run \ESlowMin--\ESlowMax$\times$ slower than their
+performance cores, moving work often costs more than it saves. We treat
+fidelity itself as a resource. Blocks are computed in single precision with
+an online, \emph{guaranteed} end-to-end max-norm error bound that holds for
+monotone explicit schemes, here the heat equation and upwind
+advection--diffusion, and that lets a run certify a user tolerance.
+Fidelity follows the carbon intensity of the electricity grid, blocks are
+placed in proportion to the measured speed of each core, and the halos
+exchanged between nodes are compressed with a bounded error. On a
+three-node bare-metal cluster of Intel i9-12900 machines, with RAPL energy
+counters, a real grid carbon trace and three validated solvers, \RunsAll{}
+measured runs show the combined system \FullSpMin--\FullSpMax$\times$
+faster than full precision at \FullEnMin--\FullEnMax$\times$ the energy,
+with end-to-end errors below $\FullLinfMax$, and FP32 \BigFPMin--\BigFPMax$\times$
+faster on a four times larger domain. The bound held in all \BoundAllRuns{}
+runs that tracked it, \BoundRatioFP--\AdvBoundRatioFP$\times$ above the
+measured error. Given a tolerance, a run starts in full precision and spends
+the error budget late; all \TolRuns{} certified runs met tolerances from
+$10^{-2}$ to $10^{-6}$. Carbon falls by
+\CarbonFPNS--\CarbonFPHeat\,\% at fixed single precision and by
+\CarbonElHeat\,\% when full precision is kept for clean hours. Classic
+diffusion balancing slows down to \DiffSlowMin$\times$ on the slow network.
+We also report what did not work: choosing between precision and coarsening
+online never beat the better knob, migration gains vanish on memory-bound
+nodes, denormal numbers made E-core kernels \DenRankX$\times$ slower until
+flushed to zero, and the bound grows exponentially with the number of
+refinements.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Adaptive mesh refinement, mixed precision, load balancing, error bounds,
+carbon-aware computing, heterogeneous processors, lossy compression.
+\end{IEEEkeywords}
+
+% ===================================================================
+\section{Introduction}
+Block-structured AMR~\cite{berger1984} concentrates resolution where the
+solution needs it, which makes the work per process change during a run.
+Dynamic load balancers repair the imbalance by migrating blocks, using
+diffusion~\cite{cybenko1989}, space-filling curves~\cite{aluru1997} or graph
+and geometric partitioners~\cite{devine2002,teresco2006}. All of them keep
+the numerical fidelity fixed and pay for balance with data movement.
+
+Commodity clusters, such as university computer labs, break three
+assumptions behind that design. Their interconnect is slow, so a migration
+or an extra off-node halo can cost more than the imbalance it removes. Their
+stencil kernels are memory-bound, so balancing that makes more processes
+compute at the same time slows each of them down. And their processors are
+hybrid: an Intel i9-12900 has eight performance (P) and eight efficiency (E)
+cores, and on our kernels the E-cores are \ESlowMin--\ESlowMax$\times$
+slower (Table~\ref{tab:cores}).
+
+This paper treats \emph{fidelity} as a resource that a runtime can spend,
+next to processors and the network. Our earlier work~\cite{agrawal2026}
+traded resolution for balance by computing a block one level coarser; here
+we make fidelity a controlled quantity with four mechanisms and one
+guarantee:
+\begin{enumerate}
+\item \textbf{Per-block precision} (FP32 instead of FP64) as the default
+fidelity knob, with the halo exchange kept in FP64.
+\item A \textbf{guaranteed end-to-end error bound} for monotone explicit
+schemes (heat, upwind advection--diffusion), tracked online per block from
+the kernel's floating-point error analysis, the convexity of the scheme and
+the AMR operators, and \textbf{certified operation}: given a tolerance, the
+run decides online when FP32 may be used so that the bound ends below it.
+\item \textbf{Carbon-elastic fidelity}: the precision of the whole domain
+follows the carbon intensity of the grid.
+\item \textbf{Speed-weighted placement} for hybrid processors, from a
+start-up calibration that includes memory contention.
+\item \textbf{Error-bounded halo compression} for the messages between
+nodes, included in the bound.
+\end{enumerate}
+Everything is measured on bare metal: run time, RAPL energy per node, carbon
+from a recorded UK grid trace, and the end-to-end error against an FP64
+reference run with the same AMR history. We also report three negative
+results, which we consider as useful as the positive ones.
+
+% ===================================================================
+\section{Related Work}
+\textbf{Mixed precision.} Lower precision for speed is established in
+numerical linear algebra, usually recovering FP64 accuracy by iterative
+refinement~\cite{baboulin2009}, and tools search for the cheapest precision
+per variable that passes a test~\cite{rubio2013}. Classical rounding-error
+analysis~\cite{higham2002} gives a priori bounds per operation. We combine
+such a bound with the stability of an explicit scheme to obtain an
+end-to-end guarantee that is updated online, and we use precision as a
+run-time fidelity knob rather than a compile-time choice.
+
+\textbf{Approximate computing.} Loop perforation and related
+techniques~\cite{sidiroglou2011,mittal2016} trade accuracy for time, usually
+validated by testing on inputs; budgets can be split over program
+phases~\cite{mitra2017}. Our budget is spent at run time and, for heat, is
+guaranteed rather than estimated.
+
+\textbf{Lossy compression.} Error-bounded compressors such as SZ~\cite{di2016}
+bound the error per value; recent work applies them to MPI
+collectives~\cite{huang2023}. We compress point-to-point halos between nodes
+only, with a simple 16-bit quantizer whose error enters our bound.
+
+\textbf{Load balancing for heterogeneous nodes.} Speed-aware balancing is
+known from object-based runtimes such as Charm++~\cite{kale1993}; we use a
+contention-aware calibration and keep the partition contiguous along the
+Hilbert curve. Asynchrony-tolerant schemes~\cite{aditya2017} relax halo
+synchrony; we keep synchronous halos.
+
+\textbf{Carbon-aware computing.} Temporal and spatial shifting of flexible
+workloads reduces emissions~\cite{wiesner2021,radovanovic2023}. Instead of
+moving work in time, we change how much accuracy is bought with the energy of
+a given hour.
+
+% ===================================================================
+\section{System}
+\subsection{Simulator and cluster}
+The simulator solves the heat equation (FTCS), advection--diffusion with
+first-order upwinding ($\mathbf{a}=(1,0.5)$, $\kappa=5\cdot10^{-4}$) and the
+lid-driven cavity at $\mathrm{Re}=100$ with artificial
+compressibility~\cite{chorin1967} on a
+block-structured AMR grid ($12\times12$ blocks of $128^2$ cells, up to two
+refinement levels) distributed over MPI ranks along a Hilbert curve. Halo
+exchanges are aggregated per neighbour rank and overlapped with interior
+computation. Every eighth step a perturbation is injected at a fixed
+sequence of blocks, so the load moves. The solvers are validated against an
+exact Gaussian solution (relative $L_2$ error $\ValHeat$), against Ghia
+et al.~\cite{ghia1982} ($u$, $v$ RMS errors \ValGhiaU, \ValGhiaV), and
+against the exact advected, diffused Gaussian (relative $L_2$ error
+\ValAdvCoarse{} on $64^2$ to \ValAdvFine{} on $512^2$ cells, observed order
+\ValAdvOrderLo--\ValAdvOrderHi, approaching the first order of upwinding).
+Energy is read from RAPL~\cite{david2010,khan2018} on every node at every
+step, and carbon is that energy times the intensity of a recorded UK grid
+trace at the step. Denormal numbers are flushed to zero in hardware
+(Section~\ref{sec:negative}).
+
+The cluster has three i9-12900 nodes (8~P + 8~E cores, 24 threads), Open
+MPI 4.1 over TCP on a private subnet of the college network
+(\BwFast\,MB/s, \LatFast\,$\mu$s), and a \emph{slow} regime emulated with
+Linux traffic control (\BwSlow\,MB/s, \LatSlow\,$\mu$s). Runs with 8 ranks
+per node use the P-cores; 16 per node use P- and E-cores.
+Fig.~\ref{fig:system} shows one step. The simulator is \SrcLines{} lines of
+C and C++; every run reports its measurements as tagged metrics, from which
+all numbers in this paper are generated.
+
+\begin{figure}[t]
+\centering\footnotesize
+\begin{tikzpicture}[node distance=4.2mm and 5mm,
+  box/.style={draw, rounded corners=1pt, align=center, inner sep=2pt, minimum height=7mm, text width=34mm},
+  wide/.style={box, text width=73mm},
+  arr/.style={-{Latex[length=1.6mm]}, thin}]
+\node[wide, fill=gray!10] (cal) {start-up: every rank times the kernel\\ $\rightarrow$ speed-weighted Hilbert partition};
+\node[box, below=of cal.south west, anchor=north west] (ci) {grid carbon intensity\\ of the step $\rightarrow$ band};
+\node[box, right=of ci] (knob) {band $\rightarrow$ fidelity knob\\ (FP64 / FP32 / coarse)};
+\node[box, below=of ci] (blk) {blocks: FP32 or FP64\\ working copies};
+\node[box, right=of blk] (ker) {vectorised kernels,\\ interior overlapped};
+\node[box, below=of blk] (halo) {halo exchange: FP64 in\\ a node, FP32 / q16 between};
+\node[box, right=of halo] (bnd) {per-block bound update\\ (one collective)};
+\node[wide, below=of halo.south west, anchor=north west, fill=gray!10] (meas) {measured every step: time, RAPL energy, carbon, shadow error};
+\draw[arr] (cal.south -| ci.north) -- (ci.north);
+\draw[arr] (ci) -- (knob);
+\draw[arr] (knob.south) -- ++(0,-2.1mm) -| (blk.north);
+\draw[arr] (blk) -- (ker);
+\draw[arr] (ker.south) -- ++(0,-2.1mm) -| (halo.north);
+\draw[arr] (halo) -- (bnd);
+\draw[arr] (bnd.south) -- (meas.north -| bnd.south);
+\end{tikzpicture}
+\caption{One step of the system (top: once at start-up).}
+\label{fig:system}
+\end{figure}
+
+\begin{table}[t]
+\caption{Kernel speed per core type (benchmark, 16 copies per node).}
+\label{tab:cores}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\input{generated/fid_tab_cores.tex}
+\end{table}
+
+\subsection{Per-block precision}
+A block in FP32 keeps a single-precision working copy of its fields; the
+kernels, vectorised for both precisions, compute on it. The halo exchange
+keeps using the FP64 copy: before a pass that reads ghosts they are copied
+into FP32, and after the update the block's outer ring is copied back. So
+the exchange, boundary conditions and migration are unchanged. FP32 is
+\FPCoreMin--\FPCoreMax$\times$ faster per cell than FP64 on our kernels
+(Table~\ref{tab:cores}). FP32 blocks keep refining and
+coarsening with AMR; an FP64 shadow step on the first step and then every
+16 steps measures their local error.
+
+\subsection{Guaranteed error bound for monotone schemes}
+\begin{theorem}
+Let an explicit scheme update every cell as $T'=\sum_k w_k T_k$ with
+$w_k\ge0$, $\sum_k w_k=1$ (monotone), with zero-flux walls and the AMR
+operators below, and let some blocks run in FP32 (unit roundoff
+$u=2^{-24}$). Let $\gamma_b$ bound the rounding of one cell update of block
+$b$ in units of $uM$, and $w_g$ the total weight of ghost cells in an edge
+or corner cell. Then after any number of steps the max-norm difference to the
+FP64 run with the same AMR history is at most $\max_b B_b$, where
+\begin{equation}
+B_b \leftarrow B_b + \min(1,w_g)\max(0, B_{\mathrm{nbr}} - B_b) + \gamma_b\,u\,M_b
+\end{equation}
+per block and substep, $B_{\mathrm{nbr}}$ the largest bound of the four face
+neighbours, $M_b$ the largest $|T|$ in the $5\times5$ blocks around $b$ at
+the start of the step; at a refinement $B_b \leftarrow 1.5B_b + 0.5\max(B_b,
+B_{\mathrm{nbr}})$. Heat (FTCS, $r=\kappa\Delta t/\Delta x^2\le1/4$):
+$\gamma=1+35r$, $w_g=2r$. Upwind advection--diffusion ($4r+c_x+c_y\le1$,
+$c=a\Delta t/\Delta x$): $\gamma=3+59r+11c_x+9c_y$, $w_g=2r+c_x+c_y$.
+\end{theorem}
+\begin{proof}[Sketch]
+A monotone update is a convex combination, and so are the halo operators
+(copy, averaging for a coarser and replication for a finer receiver) and the
+walls; such an update cannot increase the max-norm difference of two runs.
+Only edge cells read a neighbour, with total weight at most $w_g$, which gives
+the spreading term. For heat, write the FP32 update as $\hat T' =
+\mathrm{fl}(c + \mathrm{fl}(\hat r\, \hat L))$ with
+$L=(T_W+T_E+T_S+T_N)-4c$ evaluated left to right and all inputs bounded by
+$M$. With $|\mathrm{fl}(x\circ y)-x\circ y|\le u|x\circ y|$,
+\begin{align}
+|\hat L - L| &\le (2+3+4+8)\,uM = 17\,uM,\\
+|\mathrm{fl}(\hat r\hat L) - rL| &\le r\,(17+8+8)\,uM = 33\,r\,uM,\\
+|\hat T' - T'| &\le 33\,r\,uM + uM + 2r\,uM ,
+\end{align}
+where the partial sums of $L$ are at most $2M,3M,4M$ and $|L|\le8M$; $\hat r$
+is $r$ rounded to FP32; $uM$ is the final rounding ($|T'|\le M$ by
+convexity); and $2ruM$ covers the two FP64 ghosts of a corner cell rounded to
+FP32. The upwind constants follow the same way from its operation order.
+Second-order terms in $u$ are negligible. $M_b$ bounds every value two
+substeps can read by the maximum principle. Conservative linear prolongation
+with minmod slopes in $x$ and $y$ adds at most one quarter of two slope
+errors, and minmod is 1-Lipschitz, which gives the refinement factor;
+averaging cannot increase the error. Every conversion to FP32 adds $uM_b$
+once, FP64 blocks add $2\gamma_b u_{64}M_b$, flushing denormals less than the
+smallest normal number per operation, and a compressed halo $w_g$ times the
+error the receiver decodes for that face (Section~\ref{sec:halo}).
+\end{proof}
+The bound costs one collective per step (merged with the block table when
+the migration engine runs) and reads $M_b$ from the AMR indicator sweep. It holds against the
+FP64 run with the same AMR history; every run reports a hash of its AMR
+events, which we compare with the reference. Navier--Stokes is nonlinear
+and not max-norm non-expansive; there we report measured errors only.
+
+\subsection{Certified operation}\label{sec:tol}
+The bound turns a tolerance into a run-time decision. Given $\varepsilon$,
+the run starts in FP64 and after every step projects its end bound if FP32
+were used from now on, $P=(B+n\,d_{32})\,e^{gn}$ for $n$ remaining steps,
+where $d_{32}$ is the largest growth per step that FP32 can add (the local
+terms of the recursion) and $g$ the log-growth of the bound per step caused
+by refinements so far. FP32 is allowed while $P<0.8\,\varepsilon$, and every
+block returns to FP64 as soon as $P\ge\varepsilon$; the carbon policy cannot
+override this. Rounding made early is amplified by every later refinement,
+each of which can double a block's bound, so the budget is best spent late.
+The bound stays a guarantee, but whether it ends below $\varepsilon$ depends
+on refinements not yet made, so every run reports it. Compressed halos add
+error that the controller does not switch off, so certified runs exchange
+uncompressed halos.
+
+\subsection{Carbon-elastic fidelity}
+Each step's grid intensity puts it in a band (clean below the trace's first
+quartile, dirty above the third). A policy gives each band a knob (FP64,
+FP32 or coarse), and at the start of the step every block is brought to it,
+subject to its error budget. With only FP64 and FP32 the bound above holds,
+so a policy such as ``FP64 when clean, FP32 otherwise'' is carbon-elastic
+with a guaranteed error.
+
+\subsection{Speed-weighted placement}
+At start-up every rank times the workload's kernel on one block, all ranks
+at once, so that contention between the ranks of a node is part of the
+measurement (\CalibMs\,ms). Ranks receive contiguous parts of the Hilbert
+curve in proportion to their speed. If the slowest rank is within a factor
+of two of the fastest, the cores count as equal and the split stays even;
+on equal cores the spread is calibration noise.
+
+\subsection{Error-bounded halo compression}\label{sec:halo}
+Halo messages to ranks on other nodes can be sent as FP32 (half the bytes,
+error at most $u|v|$) or quantized to 16 bits per face and field between
+its minimum and maximum (about a quarter, error at most
+$(\max-\min)/131070$). Both sides decide from the node table, so no
+negotiation is needed. The receiver records the error it actually decodes
+for each face (half a quantization step plus rounding), and the bound adds it
+with weight $w_g$ instead of the worst case.
+
+% ===================================================================
+\section{Evaluation}
+Sections~\ref{sec:main}--\ref{sec:overheads} use \RunsTotal{} runs: five
+seeds (one carbon window each), 120 steps, the fixed $12\times12$ domain at
+8 and 16 ranks per node, and both network regimes, with heat and
+Navier--Stokes (phase one). A second campaign of \RunsNine{} runs on the
+normal network (phase two) adds advection--diffusion at the same
+configuration and, for Sections~\ref{sec:evtol} and~\ref{sec:scale}, a
+$24\times24$ domain (four times larger) for \BigSteps{} steps with three
+seeds. Ratios are paired by seed; $^\circ$ marks a ratio whose
+95\,\% interval of the mean log-ratio includes 1. Errors are end-to-end,
+against the FP64 reference.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fid_e1.pdf}
+\caption{Speed-up over FP64 without balancing, paired by seed, with 95\,\%
+intervals (log scale). NS: Navier--Stokes.}
+\label{fig:e1}
+\end{figure*}
+
+\begin{table*}[t]
+\caption{Speed-up over FP64 without balancing (last row: energy of the full
+system relative to FP64). N: normal, S: slow network; heat / NS at 8 or 16
+ranks per node.}
+\label{tab:e1}
+\centering\footnotesize
+\input{generated/fid_tab_e1.tex}
+\end{table*}
+
+\subsection{Main comparison}\label{sec:main}
+Fig.~\ref{fig:e1} and Table~\ref{tab:e1} compare the configurations. FP32
+blocks alone are \FPFastMin--\FPFastMax$\times$ faster on the normal network
+with end-to-end errors up to $\FPLinfMax$. On the slow network they gain only
+\FPSlowMin--\FPSlowMax$\times$, because communication dominates; adding q16
+halos between nodes restores \FullSpSlowMin--\FullSpSlowMax$\times$. The
+full system (FP32, speed placement, q16 halos) is the fastest or tied in
+every setting, \FullSpMin--\FullSpMax$\times$ faster than FP64, at
+\FullEnMin--\FullEnMax$\times$ the energy and errors below $\FullLinfMax$.
+
+Migration-based balancing does poorly. Diffusion makes up to \DiffMovesMax{}
+moves per run and collapses to \DiffSlowMin--\DiffSlowMax$\times$ on the slow
+network at 8 ranks per node. Our earlier migration engine, which values each
+move with the block's measured cost, the destination core's speed and the
+halo traffic it adds, gains \MigEightMin--\MigEightMax$\times$ on P-cores
+only and \MigSixteenMin--\MigSixteenMax$\times$ with E-cores
+(Section~\ref{sec:negative}).
+
+Speed placement matters where the cores differ: for Navier--Stokes at 16
+ranks per node it raises the FP32 speed-up from \PlaceNSFP$\times$ to
+\PlaceNSSpeed$\times$ (+\PlaceNSGain\,\%). On this fixed domain, however,
+the E-cores do not make the problem faster: the full system at 16 ranks per
+node runs \ScaleFastMin--\ScaleFastMax$\times$ the speed of 8 per node on
+the normal network and \ScaleSlowMin--\ScaleSlowMax$\times$ on the slow
+one, because $144$ blocks over $48$ ranks leave too little work per rank for
+the extra communication.
+
+Advection--diffusion, the second workload with a guarantee, behaves like
+heat: FP32 blocks are \AdvFPSpMin$\times$ faster, the full system
+\AdvFullSpMin--\AdvFullSpMax$\times$ at \AdvFullEnMin--\AdvFullEnMax$\times$
+the energy and errors below $\AdvLinfMax$, while migration gains
+\AdvMigEight$\times$ on P-cores and \AdvMigSixteen$\times$ with E-cores and
+diffusion \AdvDiffEight{} and \AdvDiffSixteen$\times$.
+
+\subsection{Error bound}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fid_bound.pdf}
+\caption{Guaranteed bound vs measured end-to-end max-norm error, every run
+of the bound experiments with FP32 blocks (8 and 16 ranks per node; heat
+from phase one, advection--diffusion from phase two).}
+\label{fig:bound}
+\end{figure}
+In all \BoundRuns{} runs of the bound experiment the theorem's conditions
+held, the run had the reference's AMR history, and the measured error
+stayed below the bound (Fig.~\ref{fig:bound}). The bound is on average
+\BoundRatioFP$\times$ above the measured error with FP32 blocks,
+\BoundRatioEl$\times$ with carbon-elastic fidelity and \BoundRatioQ$\times$
+with q16 halos, whose worst-case quantization error dominates. Most of the
+gap is worst-case rounding: the bound assumes every rounding error lines up,
+while real ones largely cancel. Tracking the bound cost
+\BoundOverhead\,\% of the run time for heat at 16 ranks per node.
+
+In phase two, with the corrected heat constant and the decoded halo error,
+heat's bound is \HeatBoundRatioNine$\times$ above the measured error
+(\HeatBoundRatioQNine$\times$ with q16 halos) and advection--diffusion's
+\AdvBoundRatioFP$\times$ (\AdvBoundRatioQ$\times$); all \BoundRunsNine{}
+runs held with the reference's AMR history. The bound has a real limit:
+every refinement can double it, so it grows exponentially with the number
+of refinements. On the $12\times12$ domain the advection--diffusion bound is
+$\AdvShortBound\,M_0$ after 120 steps but \VacBoundAdv$\,M_0$ after
+\BigSteps{} steps (heat: \VacBoundHeat$\,M_0$), which holds but says
+nothing; on the larger domain it ends at $\BigBoundHeat\,M_0$ (heat) and
+$\BigBoundAdv\,M_0$.
+
+\subsection{Certified operation}\label{sec:evtol}
+\begin{table}[t]
+\caption{Certified operation ($24\times24$ blocks, \BigSteps{} steps, 16
+ranks per node, three seeds, uncompressed halos): share of FP32 block steps,
+speed-up over FP64 and end bound relative to $M_0$. Every run met
+$\varepsilon$.}
+\label{tab:tol}
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\input{generated/fid_tab_tol.tex}
+\end{table}
+All \TolMet{} of \TolRuns{} certified runs met their tolerance
+(Table~\ref{tab:tol}). The FP32 share falls smoothly with $\varepsilon$, and
+the speed-up with it: at $\varepsilon=10^{-3}$ heat computes
+\TolHeatShareMid\,\% of its block steps in FP32 and is \TolHeatSpMid$\times$
+faster; at $10^{-6}$ the controller never switches and the bound stays at
+roundoff level ($\TolTightBound\,M_0$). At loose tolerances the controller is
+conservative: at $10^{-2}$ heat ends at $\TolHeatBoundLoose\,M_0$ with
+\TolHeatShareLoose\,\% FP32, although FP32 throughout would have ended at
+$\TolAllHeat\,M_0$, because the controller extrapolates the amplification
+seen so far. A first campaign kept q16 halos on and missed every
+$\varepsilon\le10^{-3}$, even with no FP32 step at all: the decoded halo
+error alone put the bound at $\QFloorHeat\,M_0$ (heat) and
+$\QFloorAdv\,M_0$ (advection--diffusion). Halo compression must therefore
+either be part of the controller or be off.
+
+\subsection{Larger domain and scaling}\label{sec:scale}
+\begin{table}[t]
+\caption{Larger domains, \BigSteps{} steps, normal network, three seeds:
+FP64 throughput, speed-up over FP64 (paired) and the end bound of the
+carbon-elastic run relative to $M_0$.}
+\label{tab:scale}
+\centering\scriptsize\setlength{\tabcolsep}{3pt}
+\input{generated/fid_tab_scale.tex}
+\end{table}
+On the four times larger domain (Table~\ref{tab:scale}), static FP32
+everywhere, without a bound, is \BigFPMin--\BigFPMax$\times$ faster for heat
+and advection--diffusion and \BigFPNSMin--\BigFPNSMax$\times$ for
+Navier--Stokes. On the normal network the full system is about as fast;
+q16 halos and speed placement pay on the slow network and on Navier--Stokes
+with mixed cores (Section~\ref{sec:main}). The carbon-elastic system with
+the bound is \BigElMin--\BigElMax$\times$ faster. Most of the gap to static
+FP32 is FP64 in clean hours, bought for a smaller error and bound: FP32
+throughout with the bound reaches \TolAllHeatSp$\times$ for heat
+(Table~\ref{tab:tol}, separate runs). Throughput hardly grows with ranks:
+from 4 to 16 ranks per node, FP64 reaches \FlatMin--\FlatMax$\times$ the
+throughput, so the nodes are saturated at four ranks, as expected of
+memory-bound kernels. The FP32 speed-up grows with the ranks (heat
+\BigFPHeatFour$\times$ to \BigFPHeatSixteen$\times$), because FP32 halves the
+bytes per cell. Weak scaling with about twelve blocks per rank shows the
+same.
+
+\subsection{Carbon versus accuracy}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fid_carbon.pdf}
+\caption{Carbon relative to FP64 (paired by seed, 95\,\% intervals) against
+end-to-end error, 16 ranks per node with speed placement.}
+\label{fig:carbon}
+\end{figure*}
+\begin{table}[t]
+\caption{Carbon-elastic policies, 16 ranks per node, ratios to FP64.}
+\label{tab:carbon}
+\centering\scriptsize\setlength{\tabcolsep}{3pt}
+\input{generated/fid_tab_carbon.tex}
+\end{table}
+Fig.~\ref{fig:carbon} and Table~\ref{tab:carbon} show the trade-off. Single
+precision always reduces carbon by \CarbonFPHeat\,\% (heat) and
+\CarbonFPNS\,\% (Navier--Stokes) at errors around $10^{-6}$. Keeping FP64 for
+clean hours saves \CarbonElHeat\,\% on average while keeping the error and the
+guaranteed bound smaller; its interval is wide because the five carbon
+windows differ widely (one is clean throughout, where the policy is FP64).
+Using FP32 only in dirty hours saves little in our windows. Coarsening is not competitive as a global fidelity level: coarse
+blocks keep their AMR level, so a domain coarsened throughout never refines
+and becomes a lower-resolution run (errors of $10^{-2}$ to $10^{-1}$).
+
+\subsection{Overheads}\label{sec:overheads}
+\begin{table}[t]
+\caption{Overheads and ablations (3 seeds, normal network).}
+\label{tab:e4}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\input{generated/fid_tab_e4.tex}
+\end{table}
+Table~\ref{tab:e4} lists the costs of the mechanisms. Tracking the bound
+costs \BoundOverhead\,\% for heat, whose kernel is cheap, so the bookkeeping
+weighs more than it would for heavier kernels. The start-up calibration
+takes \CalibMs\,ms. On whole runs, flushing denormals and the block-level
+cost model of the migration engine make no significant difference at this
+size; their effect is on single ranks (Section~\ref{sec:negative}).
+
+% ===================================================================
+\section{Which Knob When}
+The measurements suggest simple rules for a runtime on such a cluster.
+(i)~Single precision is the knob to use first: it was faster in every
+setting, by \FPFastMin--\FPFastMax$\times$ on the normal network, at
+end-to-end errors of about $10^{-6}$, and for heat with a guaranteed bound.
+(ii)~When the network is slow, compress the halos between nodes: there,
+FP32 blocks alone gain only \FPSlowMin--\FPSlowMax$\times$, while FP32 with
+q16 halos gains \FullSpSlowMin--\FullSpSlowMax$\times$. (iii)~Place by
+measured speed only when the cores differ by more than a factor of two;
+otherwise the calibration spread is noise. (iv)~Spend clean energy on
+accuracy: FP64 in clean hours keeps the error and the bound smaller for a
+fraction of the carbon saving. (v)~Avoid migration on slow networks:
+diffusion fell to \DiffSlowMin$\times$. Coarsening, the knob of our earlier
+work~\cite{agrawal2026}, is dominated by FP32 here. Its error is
+$10^3$--$10^5$ times larger (Table~\ref{tab:carbon}), and as a global level it
+freezes AMR. (vi)~When an accuracy is required, give a tolerance rather
+than a precision: the run then uses as much FP32 as the bound allows, and
+halo compression must be part of that decision or off.
+
+% ===================================================================
+\section{What Did Not Work}\label{sec:negative}
+\textbf{Online choice between knobs.} We tried to spend one error budget
+across FP32 and coarsening online: ratio-greedy by predicted saving per
+unit error, with measured cost ratios, probes of the coarse error, a reserve
+for FP32 and, last, a choice by measured step time in short epochs. No
+variant beat the better single knob on the cluster. Converting blocks
+between knobs costs a resize and a full-resolution check, per-block timings
+do not reflect a block's cost to the step on memory-bound nodes, and the
+step-time differences were within the noise of eight-step epochs.
+
+\textbf{Migration on memory-bound nodes.} The migration engine values a
+move with the moved block's measured cost and the halo traffic it adds;
+this made it stable, but its gains vanish with E-cores
+(\MigSixteenMin--\MigSixteenMax$\times$). Kernel time per cell depends on
+how many ranks of a node compute at once, so a model that adds
+independently measured block costs predicts gains that do not materialise.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fid_denormal.pdf}
+\caption{Kernel time per cell of the E-core ranks of one worker,
+Navier--Stokes at 16 ranks per node: IEEE gradual underflow vs flush to zero,
+without and with q16 halos.}
+\label{fig:denormal}
+\end{figure}
+\textbf{Denormal numbers.} The cavity's far-field velocities decay
+exponentially and reach the denormal range. On E-cores this is costly:
+rank~\DenRank{} ran its kernels at \DenRankOff{} instead of \DenRankFTZ\,ns
+per cell (\DenRankX$\times$, Fig.~\ref{fig:denormal}). q16 halos slightly
+perturb the fields and moved denormals onto the critical path (wall time
+\DenWallQ\,s vs \DenWallOff\,s); with flush-to-zero and
+denormals-are-zero both runs take \DenWallQF{} and \DenWallOffF\,s, and FP64
+kernel time falls by \DenKernelCut\,\%. All results above use flush to zero.
+
+% ===================================================================
+\section{Threats to Validity}
+The cluster has three nodes, and even on the four times larger domain the
+nodes saturate at four ranks, so we show no scaling beyond that; runs last
+seconds. Three workloads, one perturbation pattern and five carbon windows
+from one national trace limit generality. The bound covers monotone explicit
+schemes; for Navier--Stokes we only measure. The bound grows exponentially
+with the number of refinements, so on long runs with frequent refinement it
+holds but becomes uninformative, and the tolerance controller relies on a
+forecast of that growth. RAPL measures package energy, not the whole node.
+The slow network is emulated with traffic control, and phase two ran on the
+normal network only.
+
+% ===================================================================
+\section{Conclusion}
+Treating fidelity as a resource gives a commodity cluster with a slow
+network and hybrid processors what migration could not:
+\FullSpMin--\FullSpMax$\times$ speed and \FullEnSaveMin--\FullEnSaveMax\,\%
+less energy at errors below $\FullLinfMax$, a guaranteed bound for
+monotone schemes that held in every checked run and certifies a user
+tolerance, and a carbon-aware policy that buys accuracy with clean energy.
+The negative results point to where the next gains are: cost models that
+know a node's memory bandwidth, a bound across refinements that does not
+grow exponentially, and halo compression inside the tolerance controller.
+
+\section*{Acknowledgment}
+% TODO(authors): acknowledgements.
+
+\begin{thebibliography}{99}
+% Entries marked VERIFY were added for this draft: check every field
+% against the publisher's page before submission.
+\bibitem{agrawal2026} % VERIFY authors as published
+B.~M, D.~Agrawal, C.~Ajmera, A.~Jain, and N.~Das, ``Self-learning hybrid load balancing: A numerical thrift approach for virtualized HPC,'' in \emph{Proc. IEEE CONECCT}, 2026, doi: 10.1109/CONECCT68978.2026.11700734.
+\bibitem{berger1984} M.~J. Berger and J.~Oliger, ``Adaptive mesh refinement for hyperbolic partial differential equations,'' \emph{J. Comput. Phys.}, vol.~53, no.~3, pp.~484--512, 1984.
+\bibitem{cybenko1989} G.~Cybenko, ``Dynamic load balancing for distributed memory multiprocessors,'' \emph{J. Parallel Distrib. Comput.}, vol.~7, no.~2, pp.~279--301, 1989.
+\bibitem{devine2002} K.~Devine, E.~Boman, R.~Heaphy, B.~Hendrickson, and C.~Vaughan, ``Zoltan data management services for parallel dynamic applications,'' \emph{Comput. Sci. Eng.}, vol.~4, no.~2, pp.~90--97, 2002.
+\bibitem{teresco2006} J.~D. Teresco, K.~D. Devine, and J.~E. Flaherty, ``Partitioning and dynamic load balancing for the numerical solution of partial differential equations,'' in \emph{Numerical Solution of Partial Differential Equations on Parallel Computers}, Springer, 2006, pp.~55--88.
+\bibitem{aluru1997} S.~Aluru and F.~Sevilgen, ``Parallel domain decomposition and load balancing using space-filling curves,'' in \emph{Proc. HiPC}, 1997, pp.~230--235.
+\bibitem{baboulin2009} % VERIFY
+M.~Baboulin, A.~Buttari, J.~Dongarra, J.~Kurzak, J.~Langou, J.~Langou, P.~Luszczek, and S.~Tomov, ``Accelerating scientific computations with mixed precision algorithms,'' \emph{Comput. Phys. Commun.}, vol.~180, no.~12, pp.~2526--2533, 2009.
+\bibitem{rubio2013} % VERIFY
+C.~Rubio-Gonz\'{a}lez \emph{et al.}, ``Precimonious: Tuning assistant for floating-point precision,'' in \emph{Proc. SC}, 2013.
+\bibitem{higham2002} % VERIFY
+N.~J. Higham, \emph{Accuracy and Stability of Numerical Algorithms}, 2nd~ed. SIAM, 2002.
+\bibitem{sidiroglou2011} S.~Sidiroglou-Douskos, S.~Misailovic, H.~Hoffmann, and M.~Rinard, ``Managing performance vs. accuracy trade-offs with loop perforation,'' in \emph{Proc. ESEC/FSE}, 2011, pp.~124--134.
+\bibitem{mittal2016} S.~Mittal, ``A survey of techniques for approximate computing,'' \emph{ACM Comput. Surv.}, vol.~48, no.~4, art.~62, 2016.
+\bibitem{mitra2017} % VERIFY
+S.~Mitra, M.~K. Gupta, S.~Misailovic, and S.~Bagchi, ``Phase-aware optimization in approximate computing,'' in \emph{Proc. CGO}, 2017.
+\bibitem{di2016} % VERIFY
+S.~Di and F.~Cappello, ``Fast error-bounded lossy HPC data compression with SZ,'' in \emph{Proc. IPDPS}, 2016.
+\bibitem{huang2023} % VERIFY title, venue and year
+J.~Huang \emph{et al.}, ``C-Coll: Introducing error-bounded lossy compression into MPI collectives,'' arXiv:2304.03890, 2023.
+\bibitem{kale1993} % VERIFY
+L.~V. Kal\'{e} and S.~Krishnan, ``CHARM++: A portable concurrent object oriented system based on C++,'' in \emph{Proc. OOPSLA}, 1993.
+\bibitem{aditya2017} % VERIFY
+K.~Aditya and D.~A. Donzis, ``High-order asynchrony-tolerant finite difference schemes for partial differential equations,'' \emph{J. Comput. Phys.}, vol.~350, pp.~550--572, 2017.
+\bibitem{wiesner2021} P.~Wiesner, I.~Behnke, D.~Scheinert, K.~Gontarska, and L.~Thamsen, ``Let's wait awhile: How temporal workload shifting can reduce carbon emissions in the cloud,'' in \emph{Proc. Middleware}, 2021.
+\bibitem{radovanovic2023} A.~Radovanovi\'{c} \emph{et al.}, ``Carbon-aware computing for datacenters,'' \emph{IEEE Trans. Power Syst.}, vol.~38, no.~2, 2023.
+\bibitem{david2010} H.~David, E.~Gorbatov, U.~R. Hanebutte, R.~Khanna, and C.~Le, ``RAPL: Memory power estimation and capping,'' in \emph{Proc. ISLPED}, 2010, pp.~189--194.
+\bibitem{khan2018} K.~N. Khan, M.~Hirki, T.~Niemi, J.~K. Nurminen, and Z.~Ou, ``RAPL in action: Experiences in using RAPL for power measurements,'' \emph{ACM Trans. Model. Perform. Eval. Comput. Syst.}, vol.~3, no.~2, 2018.
+\bibitem{chorin1967} A.~J. Chorin, ``A numerical method for solving incompressible viscous flow problems,'' \emph{J. Comput. Phys.}, vol.~2, no.~1, pp.~12--26, 1967.
+\bibitem{ghia1982} U.~Ghia, K.~N. Ghia, and C.~T. Shin, ``High-Re solutions for incompressible flow using the Navier--Stokes equations and a multigrid method,'' \emph{J. Comput. Phys.}, vol.~48, no.~3, pp.~387--411, 1982.
+\end{thebibliography}
+
+\end{document}

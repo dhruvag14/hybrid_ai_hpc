@@ -518,6 +518,787 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-076 · 2026-11-04 · Phase 9 results; x3b: tolerance without q16
+**Cluster results (phase9_fast_results_20261104_153216, includes the 14:51 run):**
+* **x3 missed every eps <= 1e-3 even with 0 % FP32:** the variants used q16
+  halos, which the controller does not switch. q16 alone puts a floor on the
+  bound (heat 24², 300 steps: 1.46e-3 · M0 with no FP32 step at all; the
+  all-FP32 + q16 bound is 2.35e-3). eps = 1e-2 was met 3/3 (FP32 share
+  83 % heat, 45 % advdiff; 1.39× and 1.16×).
+* **New experiment x3b:** the same runs without q16 (FP32 + speed placement),
+  eps 1e-2, 1e-3, 3e-4, 1e-4, 1e-5, 1e-6, so the tolerance governs the only
+  rounding source it controls.
+* **The bound grows exponentially with refinements:** weak-scaling 12²,
+  300 steps (52 blocks refined) ends at 3.2 · M0 for advdiff and 0.18 for
+  heat, which is vacuous; 24² gives 4e-3 and 2e-3. It is identical at 4, 8
+  and 16 ranks per node (it does not depend on the decomposition), and it
+  held in every run.
+* **Scaling:** throughput is flat from 4 to 16 ranks per node (strong,
+  24²: heat FP64 1671 → 1558 Mcell/s), so the nodes saturate at 4 ranks.
+  The FP32 speed-up grows with ranks (heat 1.56× → 1.81×), consistent
+  with a memory-bound kernel.
+
+**x3b result (phase9_fast_results_20261104_160533, 410 runs in all):** all
+36 certified runs met eps from 1e-2 to 1e-6.
+* FP32 share: heat 65 / 43 / 25 / 13 / 2 / 0 %; advdiff 56 / 29 / 18 / 9 / 1 / 0 %.
+* Speed-up: heat 1.37× at 1e-2 and 1.22× at 1e-3.
+* The controller is conservative at loose eps. At 1e-2, heat ends at
+  7.1e-4 · M0, although all-FP32 would end at 1.6e-3, because it
+  extrapolates the amplification seen so far.
+
+**Paper:** the data is in `paper/data/phase9/`. `make_fidelity_figures.py`
+adds `fid_tab_tol`, `fid_tab_scale`, advdiff in `fid_bound` and the phase 9
+macros. New sections: certified operation (system and evaluation), larger
+domain and scaling, and the bound's exponential growth as a limitation.
+7 pages.
+
+### D-075 · 2026-11-04 · Phase 9: extension campaigns (scale, certified operation, advdiff)
+**Decision:** `phase9_campaign.sh <regime> <exps> [seeds] [steps]` on the
+same 3 nodes, tables by `scripts/phase9_tables.py` (paired statistics of
+`phase7_tables.py`, throughput = cell updates / wall time).
+
+**Experiments:**
+* **x1, strong scaling:** 24 × 24 blocks (4× the phase 7 domain), 300 steps,
+  heat / advdiff / Navier at 4, 8 and 16 ranks per node.
+* **x2, weak scaling:** about 12 blocks per rank (12², 17², 24²).
+* **x1 / x2 variants:**
+  * `fp64`;
+  * `fp32`: static FP32 everywhere, no bound, the plain mixed-precision
+    baseline;
+  * `full`: FP32 + speed placement + q16;
+  * `full-elastic`: carbon bands fp64/fp32/fp32, plus the bound for the
+    scalar workloads.
+* **x3, certified operation (D-074):** heat and advdiff, 24², 16/node: fp64,
+  full + bound, and full + `--tolerance` at 1e-2 to 1e-5.
+* **x4:** advdiff main comparison and bound check at the phase 7
+  configuration (12², 120 steps, 5 seeds); heat bound re-run with D-073.
+* **val:** advdiff grid convergence 64² to 512², heat, Ghia.
+
+**Why:** the review of the draft named three weaknesses: very short runs
+(1–3 s), one guaranteed workload, no comparison with plain static FP32. No
+more machines are available, so scale comes from the domain and the run
+length.
+
+### D-074 · 2026-11-04 · Certified operation: `--tolerance eps`
+**Decision:** a tolerance switch on the guaranteed bound, relative to M0.
+
+**What the trace showed** (`SLHLB_BOUND_TRACE=1`):
+* Every refinement can double the bound. The minmod prolongation is
+  1-Lipschitz, so a child carries B + ¼ · 2 · (B + B_nbr); this is a real
+  worst case, not slack.
+* On 8², 120 steps (WSL) the bound is amplified about e^8 ≈ 3,000× over
+  the run by refinements alone. One FP32 step at step 0 followed by pure
+  FP64 already ends at 3.6e-3.
+
+So FP32 rounding made early costs the most, and **the error budget is best
+spent late**.
+
+**Controller:**
+* The run starts in FP64.
+* After every step it projects the end bound if FP32 ran from now on:
+  P = (B + steps_left · d32) · exp(g · steps_left) · headroom.
+  * d32 is the largest per-step growth FP32 can cause: the bound's own
+    local terms, guaranteed.
+  * g is the observed log-amplification by refinements per step,
+    Σ log(max B after / before) / max(steps, 8): a forecast.
+* P < 0.8 ε allows FP32 again; P ≥ ε sends every block back to FP64.
+* The fidelity knobs cannot override it (`apply_fidelity` is forced to FP64
+  while it is off).
+
+The bound remains a guarantee. Whether the end bound met ε depends on
+refinements not yet made, so it is measured and reported:
+`METRIC_TOL_MET`, `TOL_BOUND_REL_M0`, `TOL_FP32_ON_STEP`, `TOL_SWITCHES`.
+
+**WSL** (heat, 8², 120 steps, 4 ranks): ε = 1e-2 … 3e-5 were all met, with
+an FP32 share of 50 / 38 / 26 / 18 / 9 % of block-steps. A first version
+with a fixed headroom 2 and FP32 from the start missed every ε ≤ 1e-3; it
+was replaced.
+
+### D-073 · 2026-11-04 · Bound generalised to monotone explicit schemes; heat γ corrected; per-face q16 error
+**Decision:**
+* **Bound table:** 8 doubles per block:
+  * fp32 flag;
+  * γ;
+  * refined;
+  * pending conversions;
+  * M;
+  * ghost weight w_g;
+  * not-monotone flag;
+  * largest compressed-ghost error actually received.
+* **Per-block constants** from `bound_scheme()`:
+  * The recursion only needs a monotone explicit scheme (weights ≥ 0,
+    sum 1, hence max-norm non-expansive) plus its rounding weight γ and the
+    total weight of ghost cells in an edge or corner cell.
+  * Heat: γ = 1 + 35r, w_g = 2r, valid for r ≤ ¼.
+  * Upwind advection–diffusion (D-072): γ = 3 + 59r + 11cx + 9cy,
+    w_g = 2r + cx + cy, valid for 4r + cx + cy ≤ 1.
+  * Navier–Stokes: accounting only.
+* **Correction:** heat's γ was 1 + 34r. A corner cell reads two rounded
+  ghost values (2r u M), and only r was counted. The bound grows about 2 %
+  (WSL); the 30/30 "holds" of phase 7 had 82× margin.
+* **Compressed halos:** the receiver now records each run's actual error:
+  * q16: half a step plus the rounding of lo + c·step plus the zero snap;
+  * fp32: one rounding of the decoded maximum, plus the snap.
+
+  The bound adds w_g × that error instead of the worst case u·M. The q16
+  bound becomes 12× tighter (WSL heat 8², 30 steps: 1.6e-3 → 1.3e-4, almost
+  the bound without compression).
+
+**Check (WSL):** heat and Navier fields, AMR hash and halo bytes are
+bit-identical with the previous binary in 5 configurations; only the bound
+lines change.
+
+### D-072 · 2026-11-04 · Second guaranteed workload: advection–diffusion (upwind)
+**Decision:** `--workload advdiff`:
+* **Equation:** dT/dt + a·∇T = κ ΔT, with a = (1, 0.5) and κ = 5e-4.
+* **Scheme:** explicit first-order upwind:
+  T' = T + r ΔT − cx (T − T_W) − cy (T − T_S).
+* **Time step:** 4r + cx + cy = 0.8 on the finest blocks.
+* **Boundaries:** the same zero-flux ghosts as heat (outflow east / north).
+* **Reused from heat:** init, perturbation events, AMR indicator and
+  threshold, FP32 working copy, overlap.
+
+`--validate advdiff` compares with the exact advected, diffused Gaussian.
+WSL, 4 ranks: L2 error 0.268 / 0.164 / 0.096 / 0.055 at 64² … 512²,
+ratios 1.64 → 1.75, approaching first order (upwind numerical diffusion
+~|a| dx / 2).
+
+**Why:** a second workload covered by the theorem, so the guarantee is a
+property of the scheme class, not of one equation.
+
+### D-071 · 2026-11-04 · Phase 8: paper draft "Fidelity as a Resource"
+**Decision:** a new paper `paper/fidelity_paper.tex` (IEEEtran conference;
+the earlier `slhlb_paper.tex` stays as it was). Every number, table and
+figure is generated by `scripts/make_fidelity_figures.py` from the measured
+data in `paper/data/`:
+* `phase7/` — campaigns, D-070;
+* `phase0/bench.csv` — P/E kernel benchmark, D-059, header repaired;
+* `anomaly/` — denormal diagnosis, D-069.
+
+The script writes `generated/fid_numbers.tex` (macros),
+`generated/fid_tab_{e1,carbon,cores}.tex` and `figures/fid_{e1,bound,carbon,denormal}.pdf`.
+
+**Structure:**
+* **Contributions:** per-block precision, the guaranteed heat bound
+  (theorem with proof sketch), carbon-elastic fidelity, speed-weighted
+  placement, error-bounded halo compression.
+* **Evaluation:** main comparison (both regimes), bound, carbon vs accuracy.
+* **"What did not work":** online knob choice D-062–D-064, migration on
+  memory-bound nodes D-061, denormals D-069.
+* **Threats to validity.**
+
+5 pages; builds with MiKTeX `pdflatex` (twice), no undefined references.
+**Update (author: IEEE conference, 6 pages):** expanded to exactly 6 pages:
+* a TikZ system figure (one step, plus start-up);
+* the local rounding term of the bound derived step by step (eqs. 2–4);
+* a generated overheads table (`fid_tab_e4.tex`) with an Overheads
+  subsection;
+* a "Which Knob When" section of rules from the measurements;
+* code size macro `SrcLines`.
+
+Corrected while checking: coarsening's errors are 10³–10⁵ × FP32's (E3).
+
+**Open before submission:**
+* Verify every bibliography entry marked VERIFY.
+* Confirm authors, affiliations and the citation of the earlier CONECCT
+  paper.
+* Choose the venue and its page limit.
+* Acknowledgements.
+
+### D-070 · 2026-11-04 · Phase 7: the paper's campaigns
+**Author's decision:** proceed with the plan; keep diffusion and the
+SL-HLB migration engine as comparisons.
+**Design:** one code version, FTZ on (D-069), fixed domain of 12 × 12
+blocks (the same problem at 8 and 16 ranks per node: strong scaling; the
+default domain grows with the rank count, D-067), 5 seeds (1001–1005, one
+carbon window each), 120 steps; every run is compared with an FP64
+reference of the same regime (end-to-end error, AMR hash).
+* **E1** main comparison, both network regimes, heat and Navier, 8 and 16
+  per node: fp64, diffusion, slhlb-mig, fp32, fp32-speed, full (+ q16
+  halos), full-elastic (fp64 / fp32 / fp32 by carbon band; heat with the
+  bound).
+* **E2** error bound, heat: FP32, elastic, FP32 + q16, 8 and 16 per node.
+* **E3** carbon vs accuracy, 16 per node with speed placement: the six
+  policies of D-066.
+* **E4** overheads and ablations, 16 per node, 3 seeds: FTZ off / on, bound
+  off / on, legacy / block plan model, calibration time.
+* **val** heat and Ghia validation.
+
+`phase7_campaign.sh <regime> <experiments>` appends to
+`results/phase7_<regime>/runs.csv`, so sittings can be split.
+`scripts/phase7_tables.py` builds every table: mean ± 95 % t interval;
+ratios paired by seed, with * when the 95 % interval of the mean log-ratio
+excludes 0. It writes CSV and booktabs LaTeX into `tables/`, so the paper's
+numbers are generated, not typed. New metric `METRIC_CALIBRATION_S`
+(start-up cost of `--placement speed`).
+**Cluster results (2026-11-04, `phase7_fast_results_20261104_123503` 254 runs,
+`phase7_slow_results_20261104_124903` 140 runs; none failed; measured
+75–78 MB/s and 11.1 MB/s; data and generated tables in `paper/data/phase7/`):**
+
+*E1, speed-up / energy paired with fp64 (all marked significant unless
+noted):*
+
+| | fast 8/node | fast 16/node | slow 8/node | slow 16/node |
+|---|---|---|---|---|
+| heat: full | 1.88× / 0.51× | 1.71× / 0.59× | 1.64× / 0.53× | 1.33× / 0.68× |
+| heat: fp32 | 1.88× / 0.53× | 1.86× / 0.56× | 1.24× / 0.66× | 1.05× / 0.93× (n.s.) |
+| heat: diffusion | 0.77× | 1.00× (n.s.) | **0.12×** | 0.63× |
+| heat: slhlb-mig | 1.29× | 0.85× | 1.09× | 0.83× |
+| Navier: full | 1.68× / 0.61× | 1.85× / 0.55× | 1.62× / 0.66× | 1.55× / 0.62× |
+| Navier: fp32 | 1.69× / 0.62× | 1.65× / 0.60× | 1.30× / 0.81× | 1.30× / 0.73× |
+| Navier: diffusion | 0.74× (n.s.) | 1.04× (n.s.) | **0.13×** | 0.97× |
+| Navier: slhlb-mig | 1.14× | 1.03× (n.s.) | 1.04× | 0.94× |
+
+End-to-end errors: 1.1–3.7e-6 (fp32), 2.1–5.0e-6 (full).
+* Full system (FP32 + speed placement + q16): fastest or tied in every
+  setting; on the slow network q16 is what makes FP32 pay.
+* Diffusion collapses on the slow network (1,000+ migrations).
+* The SL-HLB migration engine helps at 8/node and loses at 16/node
+  (memory-bound kernels, D-061).
+* Speed placement at 16/node: Navier fp32 1.65× → 1.85×; at 8/node it falls
+  back to even (identical to fp32).
+* Strong scaling on the same 12 × 12 domain: 16 vs 8 per node does not speed
+  this problem up (full 0.96–0.99× fast, 0.65–0.75× slow). With the
+  grow-with-ranks domain of D-067 the E-cores added throughput.
+
+*E2:* bound valid, holding and AMR-matched in 30/30 runs; bound / measured
+65× (elastic), 82× (FP32), 784× (FP32 + q16).
+
+*E3 (16/node, speed placement), carbon:* heat fp32 0.56×, el-32 0.71×
+(n.s.), el-32d 0.94× (n.s.), el-c 0.58× at 1.9e-2, coarse 0.32× at 7.1e-2;
+Navier fp32 0.62×, el-32 0.71×, el-32d 0.96× (n.s.), el-c 0.75× at 4.5e-2,
+coarse 0.84× at 0.40. Heat bound 5/5 for every fp64 / fp32 policy.
+
+*E4 (3 seeds):* `--bound` +9 % wall (heat 16/node; phase 3 measured
+1.6–3.4 %); FTZ on / off 0.97× (n.s.) for whole Navier runs; block / legacy
+plan model 1.12× / 0.88× (n.s.); calibration 0.008 s.
+
+*Validation (FTZ):* heat L2 5.70e-4; Ghia u / v RMS 0.00167 / 0.00420, as
+before.
+
+### D-069 · 2026-11-04 · 🟡 Denormals flushed in hardware by default (FTZ + DAZ)
+**Finding (`anomaly_results_20261104_120925`, Navier, 16/node, normal network,
+2 trials):**
+
+| | wall | kernel s | denormals at end |
+|---|---|---|---|
+| off | 4.06 s | 38.5 | 119,345 |
+| off + FTZ | 4.00 s | 29.3 | 0 |
+| q16 | 5.86 s | 40.7 | 137,090 |
+| q16 + FTZ | 3.98 s | 28.9 | 0 |
+| q16 without snap | 5.90 s | 40.8 | 137,090 |
+| FP32 halos | 4.32 s | 38.4 | 123,920 |
+
+* The D-068 anomaly is caused by denormals: with FTZ, q16 is as fast as no
+  compression.
+* Navier produces denormals itself: the cavity's far-field velocities decay
+  exponentially. Interior denormals summed over block maxima: 169k
+  uncompressed, 213k with q16 (+26 %), ghosts 9.2k vs 14.3k.
+* Kernels on denormals are very slow on the E-cores: rank 29 runs at 311
+  ns/cell without FTZ and 70 with FTZ (4.4×). q16 moves denormals onto blocks
+  on the critical path (rank 26: 58 → 111 ns/cell).
+* The zero snap of D-068 made no difference: identical counts and times
+  with and without it.
+* FTZ cuts the uncompressed kernel time by 24 % (38.5 → 29.3 s); the wall
+  time only by 2 %, because the critical path is elsewhere at this size.
+
+**Decision:** MXCSR FTZ + DAZ at start-up by default, the usual HPC setting;
+`SLHLB_FTZ=0` restores IEEE gradual underflow, the behaviour of all runs
+before D-069. Heat bound: a flushed input or result is off by less than the
+smallest normal number, so every substep adds (1 + 34 r) · 17 · 2⁻¹²⁶ (FP32
+blocks) or 2 · 2⁻¹⁰²² (FP64), negligible against u M. Heat has no denormals
+(T ≥ 10): same error and bound with and without FTZ (WSL); heat and Ghia
+validations unchanged. The zero snap stays (harmless).
+**Consequence:** Navier results from phases 1–6 were measured with gradual
+underflow, where the E-cores lose time on denormals; with FTZ the FP64
+baseline is faster, so gains relative to it can shrink. The phase 7
+campaigns run with FTZ throughout.
+
+### D-068 · 2026-11-04 · 🟡 Phase 6: error-bounded halo compression between nodes
+**Author's decision:** do phase 6 before the campaigns.
+**Decision:** `--halo-compress fp32|q16` (default off). It applies only to
+aggregated halo messages between ranks on different nodes; inside a node,
+shared memory makes compression pure CPU cost.
+* **fp32:** values sent as floats, half the bytes, error ≤ 2⁻²⁴ |v|.
+* **q16:** per (face, field) run the minimum and maximum, then every value as
+  a 16-bit step; about a quarter of the bytes plus 16 B per run; error ≤
+  (max − min) / 131070.
+
+Both sides know whether a message is compressed from the node table, so the
+receive size is computed the same way; it is received as MPI_BYTE and
+decoded before the ghosts are set.
+
+**Heat bound:** a block with a face neighbour on another node gets an extra
+local error of 2r × (ghost error) per substep: u M_b for fp32, 2 M_b / 131070
+for q16. The ghost enters an edge cell with weight r, a corner cell with 2r.
+Metrics `METRIC_HALO_BYTES` (actually sent), `METRIC_HALO_RAW_BYTES` (the
+compressed messages uncompressed) and `METRIC_HALO_COMPRESS_ERRMAX`. Test
+hook `SLHLB_HALO_ALL=1` compresses intra-node messages too (never on the
+cluster).
+
+**WSL (8 ranks, every message compressed through the hook, 120 steps):**
+
+| heat | halo bytes | end-to-end error | bound |
+|---|---|---|---|
+| off | 28.7 MB | 0 | 6.9e-12 |
+| fp32 | 14.4 MB | 9.3e-10 | 8.5e-5, holds |
+| q16 | 7.3 MB | 1.9e-6 | 2.2e-2, holds |
+| q16 + FP32 blocks | 7.3 MB | 1.9e-6 | 2.4e-2, holds |
+
+Largest compression error per value: 1.5e-5 (fp32), 3.7e-3 (q16), with |T|
+up to 1,300. Navier: 90.1 → 45.1 / 23.4 MB, end-to-end error 7.0e-10 /
+4.9e-6. No time gain in WSL: all messages stay in shared memory.
+
+**Cluster check:** `phase6_check.sh fast` and, after `network_regime.sh slow`
+on the master, `phase6_check.sh slow` (5 variants: FP64 with off / fp32 / q16
+halos, the best configuration (FP32 blocks + speed placement) with off / q16;
+heat and Navier at 8 and 16 per node).
+**Cluster results (2026-11-04, `phase6_fast_results_20261104_114541`,
+`phase6_slow_results_20261104_115128`; measured 86.1 MB/s / 65 µs and 11.1 MB/s
+/ 217 µs; 3 seeds, 120 steps):** speed-up over FP64 without compression, same
+regime and ranks per node:
+
+| | fast | slow |
+|---|---|---|
+| heat 8/node, FP32 / q16 halos | 1.01× / 1.02× | **1.36× / 1.48×** |
+| heat 16/node, FP32 / q16 halos | 1.00× / 1.00× | 1.01× / 1.01× |
+| Navier 8/node, FP32 / q16 halos | 1.00× / 1.00× | **1.47× / 1.46×** |
+| Navier 16/node, FP32 / q16 halos | 0.93× / **0.63×** | 0.93× / **0.62×** |
+| best (FP32 blocks + speed), without / with q16: heat 8 | 1.45× / **1.64×** | 1.00× / **1.59×** |
+| heat 16 | 1.99× / 1.88× | 1.03× / **1.31×** |
+| Navier 8 | 1.65× / 1.65× | 1.00× / **2.23×** |
+| Navier 16 | 2.02× / 1.92× | 1.22× / **1.58×** |
+
+* **Slow network:** compression is what makes the other techniques pay. FP32
+  blocks alone gain nothing there (the network is the bottleneck: best-off
+  1.00×), while best + q16 reaches 1.31–2.23×. Fast network: compression
+  alone gains nothing; the halos are not the bottleneck at 86 MB/s.
+* Only the messages between nodes are compressed, and they are a minority of
+  the halo bytes (heat 8/node 33 of 77 MB, Navier 16/node 71 of 504 MB:
+  Hilbert locality), which limits the gain at 16 per node.
+* **Errors:** largest compression error per value within the limits (FP32
+  3e-5, q16 4.3e-3 for heat with |T| up to 1,300; Navier 3e-8 / 7e-6). Heat
+  end-to-end 3.9e-9 (FP32 halos) and 7e-6 (q16); the heat bound valid and
+  holding in every run (60/60 heat runs, both regimes).
+
+**Open anomaly:** q16 alone, with FP64 blocks, Navier at 16/node, makes the
+run slower in both regimes (0.62–0.63×). Same cell updates and AMR hash as
+uncompressed (not more work). Two E-core ranks of worker 1 (26, 27) run
+their kernels about 2× slower per cell (65 → 117–144 and 74 → 96–113 ns/cell);
+the other ranks are unchanged or faster. FP32 halos and q16 with FP32 blocks
+do not show it. Suspected denormals, from q16 turning zeros next to tiny
+values into lo + 65535·step. WSL does not confirm that: the end-of-run
+denormal count is unchanged with q16, and oversubscribed per-rank timing is
+too noisy. Added anyway: decoded values below 1e-280 (q16) / 1e-30 (FP32
+halos) go out as exact zeros (error term added to the bound), and
+`METRIC_DENORMALS_FINAL`. The next cluster run will show whether either
+matters. Until then: q16 for heat and with FP32 blocks; FP32 halos for FP64
+Navier.
+**Diagnosis tools (author: "debug the anomaly first"):** environment
+switches for the simulator:
+* `SLHLB_FTZ=1`: MXCSR FTZ + DAZ, so the CPU flushes denormals in hardware.
+* `SLHLB_HALO_NOSNAP=1`: no zero snap.
+* `SLHLB_DENORM_SAMPLE=1`: denormals per block every 8 steps, interior and
+  ghosts separately, and per-block kernel ns per cell; `BLOCKTAB` lines at
+  the end.
+
+Also `METRIC_FTZ` and `METRIC_HALO_NOSNAP`. `anomaly_check.sh`: Navier,
+16/node, six variants (off, off + FTZ, q16, q16 + FTZ, q16 without snap,
+FP32 halos), 2 trials. If q16 + FTZ is as fast as off + FTZ, denormals are
+the cause.
+
+### D-067 · 2026-11-04 · 🟡 Phase 5: speed-weighted placement for P + E cores
+**Problem:** every rank starts with the same number of blocks. At 16 ranks per
+node the 8 E-core ranks are 2.8–3.7× slower (D-059), so every step waits for
+them, and 16 per node has been slower than 8 per node in every phase. The
+migration engine cannot repair it at run time (memory-bound kernels, D-061).
+**Decision:** `--placement speed` (default `even`, unchanged). At start-up
+every rank times the workload's own kernel on one base-size FP64 block, all
+ranks at once, so the node's memory contention is included. Best of 3 rounds
+of 10 updates after a warm-up round (`calibrate_speed`). The inverse times
+weight the initial Hilbert partition (`domain_create_blocks_w`): rank r owns
+the curve positions [nb·W_r, nb·W_{r+1}) with W the cumulative weight share,
+at least one block per rank. The partition is still contiguous along the
+curve, so locality is kept. Migration and AMR work on top as before. Startup
+print `PLACEMENT_WEIGHTS` (speed of each rank relative to the fastest),
+`METRIC_PLACEMENT`.
+**WSL (8 ranks, upper 4 emulated 3.5× slower, 60 steps):** calibration finds
+them (weights 0.20–0.39 against 0.78–1.00). Heat without balancing 1.00 → 0.58 s
+(migration-only even 0.59 s); Navier 3.45 → 2.18 s (migration-only 1.68 s,
+speed + migration 1.65 s). On one node migration is cheap, so placement and
+migration reach similar times; on the cluster placement should avoid moves
+between nodes.
+**Cluster results (2026-11-04, `phase5_results_20261104_113319`, fast network,
+120 steps, 3 seeds):**
+* **Calibration:** on the master and worker 2 the P-cores measure 0.99–1.00
+  and the E-cores 0.22–0.28. On worker 1 (ranks 16–31) the P-cores measure
+  0.78 and the E-cores 0.16–0.18: that node is slower overall, which even
+  placement cannot see.
+* **Domain sizes differ:** the default domain grows with the rank count
+  (9 × 9 blocks at 24 ranks, 12 × 12 at 48), so wall times across rank counts
+  compare different problem sizes. The comparison is therefore throughput
+  (cell updates / s), as a ratio to 8/node even FP64:
+
+| | heat | Navier |
+|---|---|---|
+| 8/node even FP32 | 1.53× | 1.68× |
+| 16/node even FP64 | 0.70× | 1.14× |
+| 16/node speed FP64 | 0.74× | **1.35×** |
+| 16/node speed + migration | 0.83× | 1.23× |
+| 16/node even FP32 | 1.29× | 1.64× |
+| 16/node speed FP32 | 1.50× | **2.31×** |
+
+* **Navier:** the E-cores add throughput, and speed placement adds +18 % on
+  top in FP64 and +41 % in FP32. 16/node speed + FP32 is the best
+  configuration found: 2.31× the P-only FP64 throughput, at 391 vs 1,013 nJ
+  per cell (−61 % energy per cell).
+* **Heat:** more ranks still lose (the kernel is cheap and communication
+  dominates); speed placement helps +6 % in FP64 and +15 % in FP32 at the same
+  rank count. Speed + migration is the best FP64 heat variant at 16/node.
+* **8/node** (P-cores only): speed placement cost 7–9 %. The calibration
+  spread (slowest 0.82–0.87) is not the simulation's speed spread.
+**Fix:** weight only when the cores really differ. If the slowest calibrated
+rank is ≥ 0.5 of the fastest, placement falls back to even
+(`METRIC_PLACEMENT: speed->even (equal cores)`). On the cluster this applies
+at 8/node (0.82–0.87) and not at 16/node (0.15–0.28). `phase5_summary.py`
+now reports throughput and nJ per cell across rank counts.
+**For strong scaling** (same problem at 8 and 16 per node), fix the domain,
+e.g. `--blocks-per-side 12`: to do in the phase 7 campaigns.
+
+### D-066 · 2026-11-04 · 🟡 Phase 4: carbon-elastic fidelity
+**Decision:** `--carbon-fidelity K_clean,K_mid,K_dirty`, with each K one of
+fp64, fp32 or coarse. The fidelity of the whole domain follows the grid's
+carbon band of the current step (clean < p25 ≤ mid ≤ p75 < dirty of the real
+UK trace). The band is computed from the step's own intensity at the start of
+the step, before the solve. Every block is brought to the band's knob
+(`apply_fidelity`):
+* **fp64:** restore.
+* **fp32:** FP32 where the block's budget room allows.
+* **coarse:** coarse where `coarse_fits` (FP32 reserve, probed error), else
+  FP32.
+
+The block tables are re-synced after conversions that change block sizes.
+The error budget, shadow checks and demotion of D-063 apply; the load
+balancer's own approximation action is off, since fidelity is global. With
+only fp64/fp32 the heat bound (D-065) stays valid, so these policies are
+carbon-elastic with a guaranteed error. Energy per band
+(`METRIC_ENERGY_J_CLEAN/MID/DIRTY`) comes from the RAPL sample of every step;
+carbon = that energy × the step's intensity (as before).
+
+**WSL (8 ranks, 120 steps, seed 1001: 45 clean / 66 mid / 6 dirty steps; no
+RAPL here, so time and error only):**
+
+| heat | wall | error | heat bound |
+|---|---|---|---|
+| fp64 | 1.13 s | 0 | — |
+| fp32 | 0.69 s | 7.7e-7 | 1.9e-3, valid |
+| fp64 clean / fp32 otherwise | 0.91 s | 4.9e-7 | 1.1e-3, valid |
+| fp32 only when dirty | 1.14 s | 6.5e-8 | |
+| fp32, coarse when dirty | 0.75 s | 3.3e-3 | |
+| coarse always | 0.20 s | 4.5e-2 | |
+
+Navier: fp64 3.02 s, fp32 2.59 s / 9.4e-7, coarse always 2.90 s / 0.40.
+
+**Coarse as global fidelity is a lower-resolution run:** coarse blocks keep
+their AMR level, so a domain coarsened from step 0 never refines, and the
+error checks (one level finer) do not see that. Static coarse is kept only as
+the far end of the curve.
+
+**Bug found while testing:** coarsening at the step start changed block sizes
+before the tables were synced → `MPI_ERR_TRUNCATE` in the halo exchange;
+fixed by `domain_sync_tables` after the conversions when a band uses coarse.
+
+**Cluster results (2026-11-04, `phase4_results_20261104_111736`, fast network,
+120 steps, RAPL on all 3 nodes in 72/72 runs; seeds 1001 / 1002 / 1003 =
+45 / 5 / 94 clean steps and 6 / 43 / 11 dirty, mean 172 / 216 / 134
+gCO2/kWh):** carbon as a ratio to fp64 on the same seed, mean of 3 seeds,
+with the end-to-end max-norm error and, for heat, the guaranteed bound:
+
+| policy (clean/mid/dirty) | heat 8 | heat 16 | Navier 8 | Navier 16 |
+|---|---|---|---|---|
+| fp64 always | 1.000 | 1.000 | 1.000 | 1.000 |
+| fp64 / fp64 / fp32 | 0.973 · 6.5e-7 (bound 8.2e-5) | 0.935 · 7.4e-7 (3.9e-5) | 0.904 · 2.3e-7 | 0.907 · 2.3e-7 |
+| fp64 / fp32 / fp32 | 0.777 · 2.0e-6 (1.3e-3) | 0.710 · 2.3e-6 (1.6e-4) | 0.737 · 7.2e-7 | 0.784 · 7.3e-7 |
+| fp32 always | 0.671 · 3.1e-6 (2.6e-3) | 0.537 · 3.7e-6 (3.1e-4) | 0.600 · 1.1e-6 | 0.671 · 1.1e-6 |
+| fp32 / fp32 / coarse | 0.716 · 1.5e-2 | 0.598 · 1.5e-2 | 0.672 · 5.0e-2 | 0.685 · 5.0e-2 |
+| coarse always | 0.292 · 7.1e-2 | 0.254 · 7.1e-2 | 0.880 · 0.40 | 0.940 · 0.40 |
+
+* The heat bound was valid and held in every fp64/fp32 run (3/3 per policy
+  and size).
+* FP32 always cuts carbon by 33–46 % at end-to-end errors of 1–4e-6.
+* The FP64/FP32 mixes form a monotone curve between FP64 and FP32-always.
+* Elastic effect: the carbon saving exceeds the energy saving in 11 of 12
+  seed × size cases of fp64/fp32/fp32. Mean energy / carbon: heat 8
+  0.814 / 0.777, heat 16 0.748 / 0.710, Navier 8 0.766 / 0.737, Navier 16
+  0.800 / 0.784. Energy is spent at FP64 when the grid is clean and saved
+  when it is dirty.
+* Seed 1003 (94 clean steps): fp64/fp32/fp32 stays close to fp64 (energy
+  0.85–0.98), as it should.
+* Energy follows time for heat; for Navier at 16/node energy drops more than
+  time (FP32 0.667 energy vs 0.740 time).
+* The small policy differences are within run-to-run noise: per-seed ratios
+  vary by about ±10 %, e.g. fp64/fp64/fp32 Navier 8 gives 0.85 / 1.00 / 0.89.
+  With 3 seeds, the ±3–10 % of FP32-only-when-dirty is not significant; the
+  20–46 % of the other policies is.
+* Mixing in coarse is worse than FP32 always on both carbon and error.
+  Coarse always is a lower-resolution run: heat −71 % carbon at 7e-2;
+  Navier saves little at 0.40.
+
+**Reading for the paper:** FP32 alone gives most of the carbon saving at
+~1e-6 error. Elastic fidelity buys a tighter *guaranteed* bound at a carbon
+price: heat 16 bound 3.1e-4 (fp32 always) → 1.6e-4 (fp64 when clean) →
+3.9e-5 (FP32 only when dirty) for carbon 0.54 → 0.71 → 0.94, and it targets
+the saving at high-carbon hours (carbon saving > energy saving).
+
+### D-065 · 2026-11-02 · 🟡 Phase 3: FP32 default knob; guaranteed error bound for heat
+**Author's decision:** FP32 becomes the default approximation knob
+(`--approx-kind` default `fp32`, was `coarse`; `coarse` and `auto` stay as
+options); go on to phase 3.
+**Theorem (heat, FP32 blocks, max norm, against the FP64 run with the same
+AMR history):**
+* FTCS with r = κ dt / dx² ≤ 1/4 (here r ≤ 0.2) is a convex combination of a
+  cell and its 4 neighbours; halo copy, averaging (coarser receiver),
+  replication (finer receiver) and the zero-flux walls are convex too. So a
+  substep cannot increase the max-norm difference of two runs; injected
+  perturbations are identical in both runs and cancel.
+* Per substep only the block's edge cells see a face neighbour (weight r,
+  corners 2r): B_b ← B_b + 2r · max(0, B_nbr − B_b) + δ_b.
+* Local rounding of an FP32 block, from the kernel's operation order, unit
+  roundoff u = 2⁻²⁴, inputs bounded by M_b: δ_b ≤ (1 + 34 r) u M_b. That is
+  17 u M for the four-term Laplacian sum, 8 u M each for rounding r and for
+  the product, u M for the update, and r u M for the FP32 ghosts. M_b is the
+  max |T| at the step start over the 5 × 5 blocks around b; by the max
+  principle that bounds everything the two substeps can read. FP64 blocks
+  contribute 2 (1 + 34 r) u₆₄ M_b (both runs round). Every FP32 conversion
+  (entering FP32, resize, perturbation event) adds u M_b once.
+* Refinement uses conservative linear prolongation with minmod slopes in x
+  and y (offsets ±1/4; minmod is 1-Lipschitz):
+  B_b ← 1.5 B_b + 0.5 max(B_b, B_nbr). Averaging on coarsening and on the
+  final sampling cannot grow it.
+* End-to-end bound = max_b B_b.
+
+**Implementation:** `--bound`: one Allreduce (MAX) per step of a table with,
+per block, FP32 during the solve, r of the solve resolution, refined this
+step, conversions, and max |field|; every rank updates the replicated per-block
+bounds identically. `METRIC_BOUND_ABS`, `METRIC_BOUND_REL` (bound / max |ref|,
+the same normalisation as `METRIC_FINAL_LINF_ERR`), `METRIC_BOUND_HOLDS`, and
+`METRIC_BOUND_VALID` (heat, no coarse blocks, r ≤ 1/4). `METRIC_AMR_HASH`
+checks that a run had the reference's AMR history. `--bound-limit L`: once
+the bound reaches L/2 (relative to the initial max), every FP32 block returns
+to FP64 and no new approximation starts. Later refinements can still scale
+the bound (up to 1.5× each), so the guard limits the rounding the run adds,
+not the end-to-end bound. Navier–Stokes: the same bookkeeping, printed as an
+accounting figure only (nonlinear, not max-norm non-expansive); evidence is
+empirical.
+
+**WSL (8 ranks, 120 steps, 2 seeds; AMR hash equal to the reference in every
+run):**
+
+| | measured max-norm error | bound | ratio |
+|---|---|---|---|
+| heat, forced FP32 | 2.6e-7–4.1e-7 | 9.6e-4–1.1e-3 | ~3,000× |
+| heat, full SL-HLB | 4.2e-8–9.7e-8 | 2.0e-5–1.1e-3 | |
+
+* The bound held in every run.
+* Of the looseness, about 1.1e-4 is worst-case rounding accumulation (234
+  substeps × 7.8 u, every error assumed to line up); the rest, about 10×, is
+  refinement amplification.
+* An earlier version used the global max M and full neighbour spreading: the
+  bound was 0.3–0.8, valid but useless.
+* Guard L = 1e-4 trips at step 49: measured error 4.1e-8 against 2.0e-7
+  without the guard, but the final bound is 7.1e-4, because refinements after
+  the trip scale it.
+* Navier, forced FP32: measured 4.4e-7, accounting 4.4e-2.
+
+**Cluster results (2026-11-02, `phase3_results_20261102_124954`, fast
+network, 120 steps, seeds 1001/1002/1004/1005):** heat bound **valid and
+holding in 24 of 24 runs**, AMR history equal to the reference in 48 of 48
+runs (heat and Navier).
+
+| heat | measured max-norm error | bound | bound / measured |
+|---|---|---|---|
+| 8/node, forced FP32 | 3.1e-6 | 9.6e-4 | 312× |
+| 8/node, full SL-HLB | 2.6e-6 | 3.8e-4 | 152× |
+| 16/node, forced FP32 | 3.7e-6 | 2.6e-4 | 70× |
+| 16/node, full SL-HLB | 2.6e-6 | 1.4e-4 | 51× |
+
+The bound is much tighter on the cluster (51–312×) than in WSL (~3,000×):
+with 24–48 ranks the measured error is ~10× larger (3e-6), while the bound
+is similar or smaller.
+* **Guard (1e-4):** trips at step 33 (8/node) and 53–55 (16/node); measured
+  error 4.3e-7 / 1.4e-6, i.e. 7× / 2.7× lower; the final bound is 6.8e-4 /
+  1.7e-4, scaled by later refinements, as expected.
+* **Navier:** measured 3.8e-8–3.8e-7 (no guarantee; accounting figure
+  3.5e-3–2.9e-2).
+* **Overhead of `--bound`:** against the same variants without it (phase 2,
+  120 steps), forced FP32 is 16 % slower for heat at 8/node (0.664 vs
+  0.571 s), 8 % at 16/node and 3 % for Navier. Heat's kernel is cheap, so
+  the extra max |T| pass over all cells and the per-step Allreduce cost about
+  as much as a kernel sweep. The guard runs end up slower than the baseline
+  (0.86× / 0.98×): after the trip there is nothing left to approximate, but
+  the bookkeeping continues.
+**Overhead cut (author: "cut overhead first"):** M_b now comes from the AMR
+indicator pass of the previous step, in the same sweep
+(`solver_indicator_max`), times 1 + 4u for FP32 rounding. The max principle,
+averaging and minmod prolongation create no new extrema. A full pass is made
+only where that value is missing: the first step, a perturbed block, coarse
+blocks (no indicator), and new blocks; the value travels with migrations. With
+SL-HLB the bound table rides on the block-table Allreduce (SUM; every entry has
+one owner), so no extra collective. WSL, heat forced FP32, 3 trials: bound
+6.1e-4–1.1e-3, valid and holding; wall time with `--bound` 1.36–1.53 s vs
+1.43–1.69 s without (within noise); baseline + `--bound` (separate reduce)
+7e-12 against a measured 0. `phase3_check.sh` gains `apxonly-nobound` to
+measure the overhead on the cluster.
+**Cluster rerun (2026-11-04, `phase3_results_20261104_105806`, 120 steps,
+4 seeds, package deployed with `push_to_cluster.ps1` over Tailscale):** heat
+bound valid and holding in 24/24 runs again, AMR history equal in 64/64;
+bound / measured 44–510× (forced FP32: 9.7e-4 vs 3.1e-6 at 8/node, 2.6e-4 vs
+3.7e-6 at 16/node). Overhead of `--bound`, same runs with and without it:
+
+| | without | with | overhead |
+|---|---|---|---|
+| heat 8/node | 0.562 ± 0.008 s | 0.581 ± 0.007 s | +3.4 % (was 16 %) |
+| heat 16/node | 0.980 ± 0.045 s | 0.995 ± 0.030 s | +1.6 % (was 8 %) |
+| Navier 8/node | 2.348 ± 0.064 s | 2.501 ± 0.057 s | +6.5 % |
+| Navier 16/node | 4.206 ± 0.258 s | 4.453 ± 0.576 s | +5.9 % |
+
+For Navier `solver_indicator_max` scans all 3 fields with a per-cell
+FP32/FP64 test, which does not vectorise; since the bound is only an
+accounting figure for Navier, leave `--bound` off there (or split the loop by
+type, as `solver_indicator` does, if it is ever needed).
+
+### D-064 · 2026-11-02 · 🟡 Auto picks the knob by measured step time (knob epochs)
+**Author's decision:** measure each knob's effect on the real step time
+instead of block time (block-level ratios disagree with wall time, D-063).
+**Decision:** with `--approx-kind auto` the run after warm-up is cut into
+epochs of 8 steps (= the perturbation interval, one event per epoch). Every
+epoch uses one knob for all approximated blocks: FP32, or coarse wherever the
+block's budget allows (probe error ≤ room after the FP32 reserve), the rest
+FP32; at an epoch change each rank converts its approximated blocks
+(`convert_to_knob`: coarse → FP32 demotion, FP32 → coarse where it fits).
+Score of an epoch: mean of rank 0's measured step time / full-resolution-
+equivalent cell updates (fused allgather, identical on all ranks), first 2
+steps of the epoch left out. Epochs 0–3 alternate FP32 / coarse; then the knob
+with the lower mean score, the other one every 3rd epoch. Within an epoch the
+hot rank's item (FP32 on a full block; in a coarse epoch also coarse or FP32 →
+coarse) is the one with the largest saving by the fixed effective ratios,
+which only rank one rank's blocks against each other. Measured block ratios,
+probes, reserve and demotion stay (ratios as metrics only). Metrics:
+KNOB_EPOCHS_*, KNOB_SCORE_* (ns per equivalent cell), KNOB_LAST,
+KNOB_CONVERSIONS.
+**WSL (8 ranks, forced approximation, 60 steps, 2 seeds):** 4 FP32 + 3 coarse
+epochs; heat picks FP32 (score 1.25–1.38 vs 1.29–1.79; coarse heat is slower on
+the laptop), Navier scores within noise (6.3 vs 6.6). In a 60-step run four of
+seven epochs are exploration; the cluster check should use 120 steps.
+Navier with budget 1e-4: end-to-end L2 1.1e-4 and 4.5e-3 -- converting several
+blocks at once in one epoch change can exceed what the per-block budget
+suggests: the budget bounds each block's accumulated per-step error, not the
+end-to-end error (phase 3).
+**Cluster results (2026-11-02, `phase2_results_20261102_122248`, 120 steps,
+4 seeds), forced approximation, speed-up / mean end-to-end L2:**
+
+| | coarse | FP32 | auto | auto b 1e-3 | auto b 1e-4 |
+|---|---|---|---|---|---|
+| heat 8/node | **1.51×** / 7.4e-3 | 1.31× / 4.4e-7 | 1.25× / 3.7e-3 | 1.24× / 3.2e-3 | 1.23× / 3.0e-4 |
+| heat 16/node | **1.67×** / 6.2e-4 | 1.37× / 1.0e-6 | 1.31× / 2.0e-4 | 1.33× / 1.6e-4 | 1.28× / 2.0e-4 |
+| Navier 8/node | 1.02× / 2.2e-4 | **1.40×** / 7.7e-8 | 1.23× / 3.0e-3 | 1.11× / 9.8e-4 | 1.15× / 2.2e-3 |
+| Navier 16/node | 0.67× / 1.4e-4 | **0.94×** / 1.1e-8 | 0.87× / 3.4e-4 | 0.84× / 3.0e-4 | 0.94× / 1.1e-4 |
+
+Full engine: auto 1.09× / 0.90× / 1.15× / 1.04× against FP32 1.19× / 0.90× /
+1.22× / 1.11× (heat 8, heat 16, Navier 8, Navier 16).
+* Knob choice: heat picks coarse (right) in 23 of 24 forced runs; Navier picks
+  FP32 (right) at 16/node and with budgets 1e-3 / 1e-4, but coarse (wrong) in
+  all 4 runs with budget 1e-2 at 8/node: the epoch scores differ by only
+  1–8 % there, within the epoch-to-epoch spread.
+* Even with the right knob auto is slower than that knob alone, and for heat
+  slower than FP32 alone: switching costs more than it gains. Heat 8/node:
+  148 block conversions per run (each a resize plus a full-resolution first
+  step); shadow time 0.71 s, as much as coarse-only (0.65 s), for a smaller
+  compute saving (1.12 s vs 0.90 s coarse-only, 1.31 s FP32-only). The four
+  exploration epochs and a re-check every third epoch keep blocks moving.
+* The budget does not bound the end-to-end error: Navier 8/node b 1e-4 gives
+  2.2e-3 (max 2.9e-3), heat 8/node b 1e-2 gives 3.7e-3.
+**Conclusion:** across four rounds (D-062–D-064) no variant of dynamic knob
+choice beat the best single knob on this cluster; the obstacles are the cost
+of switching a block between knobs, noisy step-time scores at epoch scale and
+the memory-bound kernels (D-061). FP32 alone is the robust knob: 1.31–1.40×
+forced (P-cores) at 1e-8–1e-6 error, never worse than coarse for Navier.
+Author's call: keep FP32 as the default knob and go to phase 3, or try a
+one-time choice (explore, then fix the knob for the rest of the run, no
+re-checks).
+
+### D-063 · 2026-11-02 · 🟡 Auto: measured cost ratios and coarse probes
+**Decision (author: "add both"), fixes the two input problems of D-062:**
+* **Measured effective ratios:** every approximated block-step gives a sample
+  (kernel time + shadow/probe time) / FP64 full cost before approximating
+  (`Block.cost_full`, rescaled on AMR, carried on migration); per-kind means
+  over all ranks (fused allgather, 4 more doubles, EXT 21) replace the
+  constants 0.50 / 0.61 once a kind has 8 samples. Upgrade saving = full cost
+  × (r32 − rc); a knob that is not cheaper is not a candidate.
+* **Coarse probe on FP32 blocks:** with each FP64 shadow step of an FP32 block
+  (first step, then every 16) the same FP64 state is restricted to n/2
+  (interior 2×2 averages, face ghosts pairwise averages) and stepped once;
+  its error against the FP64 reference (same measure as the coarse shadow
+  error) becomes the block's `err_probe` and a coarse sample for the global
+  mean. Upgrades use the block's own probed error, so no prior is needed and
+  the budget decides per block.
+**WSL (8 ranks, forced approximation, auto, 2 seeds):** 4–48 probes per run;
+upgrades go to blocks whose probed coarse error fits the room. Navier
+end-to-end error now follows the budget: 1e-2 → 4.4e-4 / 5.5e-4, 1e-3 →
+2.2e-4 / 2.3e-4, 1e-4 → 1.1e-4 / 1.8e-4 (before: 1e-3 and 1e-4 = FP32 only).
+Heat 1e-2 → 3.0e-4 / 3.3e-4, 1e-3 → 2.6e-4 / 3.5e-4, 1e-4 → 1.7e-4 / 5.1e-4
+(not monotone). Measured ratios are noisy on the laptop (FP32 0.52–1.1,
+coarse 0.37–1.24) and miss costs outside the block (halo resampling between
+resolutions, resizing): for heat they rate coarse cheaper than FP32 while
+coarse runs are slower in wall time here (0.55 s vs 0.47 s).
+**Cluster run (2026-11-02, `phase2_results_20261102_113722`, 4 seeds),
+speed-up / end-to-end L2, forced approximation:**
+heat 8/node coarse 1.56× / 3.5e-3, FP32 1.17× / 2.5e-7, auto 1.21× / 3.8e-4
+(b 1e-3: 1.17× / 2.9e-4, b 1e-4: 1.19× / 4.0e-4); heat 16/node coarse 1.61×,
+FP32 1.29×, auto 1.32× / 1.8e-4; Navier 8/node coarse 1.05×, FP32 1.38× /
+2.2e-8, auto 1.11× / 3.3e-3 (b 1e-3: 1.11× / 2.6e-4, b 1e-4: 1.20× / 1.7e-4);
+Navier 16/node coarse 0.89×, FP32 1.09×, auto 1.01× / 5.3e-4. Full engine:
+auto 1.08–1.15× (8/node), 0.90× / 1.08× (16/node), errors 1e-8–8e-5. The
+budget sweep now differs from FP32-only and the Navier error falls with the
+budget (3.3e-3 → 2.6e-4 → 1.7e-4), but auto is still not faster than the
+best single knob.
+**Per-rank timers explain why:** (1) a Navier block upgraded to coarse
+spends its whole budget in ~8 steps (~1.3e-3 per step) and the budget rule
+then returns it to FP64 for the rest of the run, so it loses FP32's saving
+too; (2) the measured saving omits the AMR indicator, which coarse blocks skip
+and FP32 blocks do not (heat, 8/node, summed over ranks: compute + AMR 0.47 s
+coarse vs 1.01 s FP32, while the block-level ratios rated them about equal).
+**Fix 2 (D-063b):** coarsening may only spend the budget beyond an FP32 reserve
+(expected FP32 error × steps left); a coarse block whose next step would eat
+into the reserve, or that hits the hard error limit, goes back to FP32, not to
+FP64 (`demote_to_fp32`, probe cleared). The AMR indicator is timed per block;
+its time enters the full cost and the effective-ratio samples. WSL: 2–12
+demotions per run; errors within the budget.
+**Cluster run 3 (2026-11-02, `phase2_results_20261102_120036`, fix 2, 4 seeds),
+forced approximation, speed-up / end-to-end L2:** heat 8/node coarse 1.55× /
+3.3e-3, FP32 1.16× / 2.5e-7, auto 1.22× / 2.7e-4 (b 1e-3 1.23× / 3.5e-4, b 1e-4
+1.19× / 3.0e-4); heat 16/node coarse 1.61×, FP32 1.28×, auto 1.31× / 1.8e-4;
+Navier 8/node coarse 1.04×, FP32 1.37× / 2.2e-8, auto 1.24× / 3.3e-3 (b 1e-3
+1.07× / 2.6e-4, b 1e-4 1.12× / 1.0e-4); Navier 16/node coarse 0.87×, FP32
+1.11×, auto 1.13× / 6.1e-4 (b 1e-3 1.05×, b 1e-4 1.06×). Full engine 1.07–1.18×
+(8/node), 0.89× heat / 1.07× Navier (16/node). Demotions now occur (Navier up
+to 13.5 per run) and heat upgrades rose (928 coarse block-steps), but auto is
+still not faster than the best single knob. With small budgets Navier auto
+even drops FP32 (1–2 FP32 blocks against 7 for FP32-only): the measured FP32
+ratio there is 1.09–1.10 (> 1: no saving), although FP32-only runs are 1.37×
+faster in wall time. The measured block-level ratios (kernel + shadow/probe +
+AMR time / full cost) do not track wall time on these nodes: heat coarse
+measures 0.40–0.44 against FP32 0.66–0.88 yet only part of coarsening's wall
+gain is taken; Navier FP32 measures 0.90–1.10 while it is the fastest knob.
+Same root cause as D-061: kernel time per cell depends on how many ranks
+compute at once (memory bandwidth), so a block's measured time is not its
+cost to the step.
+**Status:** the allocator rule, probes, reserve and demotion work as designed
+and the Navier error follows the budget (3.3e-3 → 2.6e-4 → 1.0e-4); the time
+side is not solved. Open (author's call): measure each knob's effect on the
+real step time (run- or epoch-level comparison) instead of block time, or
+keep FP32 as the default knob and go on to phase 3.
+
 ### D-062 · 2026-11-02 · 🟡 Phase 2: one error budget, ratio greedy over both knobs
 **Author's decision:** move on to phase 2; the engine work of D-061 is parked
 (memory-bandwidth-aware load model still to do).
@@ -553,9 +1334,42 @@ budgets still allowed upgrades whose first coarse step alone exceeded them
 (Navier, budget 1e-4: end-to-end error 1.1e-3). With it, WSL Navier
 approximation-only: budget 1e-2 → 4–6 upgrades, error 7.4e-4 / 8.7e-3; budget
 1e-3 and 1e-4 → FP32 only, error 7.9e-8 (a coarse Navier step costs ~1.5e-3).
-**Cluster check:** `phase2_check.sh` (9 variants incl. an error-budget sweep
-for auto, heat/Navier × 8 and 16 per node, seeds 1001/1002/1004/1005).
-**Not verified:** cluster.
+**Cluster results (2026-11-02, `phase2_results_20261102_112009`, fast network,
+4 seeds), speed-up over FP64 baseline / end-to-end L2 error:**
+
+| | coarse | FP32 | auto | auto b=1e-3 | auto b=1e-4 |
+|---|---|---|---|---|---|
+| full, heat 8 | 1.21× / 1.7e-4 | 1.20× / 8.9e-8 | 1.16× / 7.4e-8 | | |
+| full, heat 16 | 0.89× / 1.7e-5 | 0.91× / 1.8e-7 | 0.90× / 4.8e-8 | | |
+| full, Navier 8 | 1.06× / 1.8e-4 | 1.10× / 1.1e-8 | 1.07× / 6.3e-9 | | |
+| full, Navier 16 | 1.03× / 3.2e-4 | 1.11× / 7.9e-9 | 1.08× / 6.4e-5 | | |
+| forced, heat 8 | 1.55× / 3.7e-3 | 1.20× / 2.6e-7 | 1.22× / 1.1e-4 | 1.20× / 2.5e-7 | 1.21× / 2.5e-7 |
+| forced, heat 16 | 1.63× / 5.3e-4 | 1.33× / 6.4e-7 | 1.35× / 9.6e-5 | 1.32× / 6.4e-7 | 1.33× / 6.1e-7 |
+| forced, Navier 8 | 1.04× / 4.3e-4 | 1.44× / 2.2e-8 | 1.25× / 1.5e-2 | 1.42× / 2.2e-8 | 1.44× / 2.2e-8 |
+| forced, Navier 16 | 0.87× / 3.4e-4 | 1.14× / 2.0e-8 | 1.06× / 4.5e-4 | 1.15× / 2.0e-8 | 1.12× / 2.0e-8 |
+
+* Full engine: auto keeps FP32's accuracy (except one upgrade in Navier 16)
+  but is not faster than FP32; the engine approximates 1–4 blocks per run.
+  Heat at 16 per node loses with every knob (0.89–0.91×): the parked engine
+  problem (D-061).
+* Forced, heat: auto spends 1/30 of coarsening's error for +2 % over FP32
+  (11 upgrades, 506 coarse block-steps vs 1734 for coarse-only); measured
+  coarse is much faster than FP32 here (1.55× vs 1.20×), the fixed effective
+  ratios (coarse 0.50, FP32 0.61) understate it, so upgrades look worth little.
+* Forced, Navier: auto's upgrades make it slower and much less accurate than
+  FP32 (1.25× / 1.5e-2 vs 1.44× / 2.2e-8): coarse Navier is slower than FP32 on
+  the cluster, which the fixed ratios do not know.
+* Budget sweep: b = 1e-3 and 1e-4 give exactly FP32-only for both workloads,
+  heat included (coarse heat error is only ~1e-5 per step): with no coarse
+  sample yet the prior (half the error limit, 1e-2) does not fit the room, so
+  coarse is never tried and never measured.
+**Conclusion:** the allocator's rule is right but its inputs are not: it
+needs (1) measured cost ratios per kind (time actually saved, incl. shadow
+cost) and (2) a measured coarse error before coarsening is first spent.
+Proposed: online per-kind cost ratios from cost before / after each
+approximation, and a coarse probe in the FP64 shadow step of FP32 blocks (one
+coarse step from the same state every 16 steps) so every upgrade candidate
+has a measured coarse error.
 
 ### D-061 · 2026-11-02 · 🟡 Engine fix: plans valued with the real block, core speed and halo cost
 **Problem (phase 1 cluster run, D-060):** at 16 ranks per node SL-HLB made up
