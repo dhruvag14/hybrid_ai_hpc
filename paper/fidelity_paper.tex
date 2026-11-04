@@ -127,7 +127,7 @@ guaranteed rather than estimated.
 
 \textbf{Lossy compression.} Error-bounded compressors such as SZ~\cite{di2016}
 bound the error per value; recent work applies them to MPI
-collectives~\cite{huang2023}. We compress point-to-point halos between nodes
+collectives~\cite{huang2024}. We compress point-to-point halos between nodes
 only, with a simple 16-bit quantizer whose error enters our bound.
 
 \textbf{Load balancing for heterogeneous nodes.} Speed-aware balancing is
@@ -576,8 +576,8 @@ grow exponentially, and halo compression inside the tolerance controller.
 % TODO(authors): acknowledgements.
 
 \begin{thebibliography}{99}
-% Entries marked VERIFY were added for this draft: check every field
-% against the publisher's page before submission.
+% Entries marked VERIFY must still be checked against the published
+% version; all others were checked online on 2026-11-04.
 \bibitem{agrawal2026} % VERIFY authors as published
 B.~M, D.~Agrawal, C.~Ajmera, A.~Jain, and N.~Das, ``Self-learning hybrid load balancing: A numerical thrift approach for virtualized HPC,'' in \emph{Proc. IEEE CONECCT}, 2026, doi: 10.1109/CONECCT68978.2026.11700734.
 \bibitem{berger1984} M.~J. Berger and J.~Oliger, ``Adaptive mesh refinement for hyperbolic partial differential equations,'' \emph{J. Comput. Phys.}, vol.~53, no.~3, pp.~484--512, 1984.
@@ -585,23 +585,23 @@ B.~M, D.~Agrawal, C.~Ajmera, A.~Jain, and N.~Das, ``Self-learning hybrid load ba
 \bibitem{devine2002} K.~Devine, E.~Boman, R.~Heaphy, B.~Hendrickson, and C.~Vaughan, ``Zoltan data management services for parallel dynamic applications,'' \emph{Comput. Sci. Eng.}, vol.~4, no.~2, pp.~90--97, 2002.
 \bibitem{teresco2006} J.~D. Teresco, K.~D. Devine, and J.~E. Flaherty, ``Partitioning and dynamic load balancing for the numerical solution of partial differential equations,'' in \emph{Numerical Solution of Partial Differential Equations on Parallel Computers}, Springer, 2006, pp.~55--88.
 \bibitem{aluru1997} S.~Aluru and F.~Sevilgen, ``Parallel domain decomposition and load balancing using space-filling curves,'' in \emph{Proc. HiPC}, 1997, pp.~230--235.
-\bibitem{baboulin2009} % VERIFY
-M.~Baboulin, A.~Buttari, J.~Dongarra, J.~Kurzak, J.~Langou, J.~Langou, P.~Luszczek, and S.~Tomov, ``Accelerating scientific computations with mixed precision algorithms,'' \emph{Comput. Phys. Commun.}, vol.~180, no.~12, pp.~2526--2533, 2009.
-\bibitem{rubio2013} % VERIFY
-C.~Rubio-Gonz\'{a}lez \emph{et al.}, ``Precimonious: Tuning assistant for floating-point precision,'' in \emph{Proc. SC}, 2013.
-\bibitem{higham2002} % VERIFY
+\bibitem{baboulin2009} % verified 2026-11-04 (doi 10.1016/j.cpc.2008.11.005)
+M.~Baboulin, A.~Buttari, J.~Dongarra, J.~Kurzak, J.~Langou, J.~Langou, P.~Luszczek, and S.~Tomov, ``Accelerating scientific computations with mixed precision algorithms,'' \emph{Comput. Phys. Commun.}, vol.~180, no.~12, pp.~2526--2533, 2009, doi: 10.1016/j.cpc.2008.11.005.
+\bibitem{rubio2013} % verified 2026-11-04 (ACM, 9 authors)
+C.~Rubio-Gonz\'{a}lez \emph{et al.}, ``Precimonious: Tuning assistant for floating-point precision,'' in \emph{Proc. SC}, 2013, art.~27, doi: 10.1145/2503210.2503296.
+\bibitem{higham2002} % verified 2026-11-04 (ISBN 978-0-89871-521-7)
 N.~J. Higham, \emph{Accuracy and Stability of Numerical Algorithms}, 2nd~ed. SIAM, 2002.
 \bibitem{sidiroglou2011} S.~Sidiroglou-Douskos, S.~Misailovic, H.~Hoffmann, and M.~Rinard, ``Managing performance vs. accuracy trade-offs with loop perforation,'' in \emph{Proc. ESEC/FSE}, 2011, pp.~124--134.
 \bibitem{mittal2016} S.~Mittal, ``A survey of techniques for approximate computing,'' \emph{ACM Comput. Surv.}, vol.~48, no.~4, art.~62, 2016.
-\bibitem{mitra2017} % VERIFY
-S.~Mitra, M.~K. Gupta, S.~Misailovic, and S.~Bagchi, ``Phase-aware optimization in approximate computing,'' in \emph{Proc. CGO}, 2017.
-\bibitem{di2016} % VERIFY
-S.~Di and F.~Cappello, ``Fast error-bounded lossy HPC data compression with SZ,'' in \emph{Proc. IPDPS}, 2016.
-\bibitem{huang2023} % VERIFY title, venue and year
-J.~Huang \emph{et al.}, ``C-Coll: Introducing error-bounded lossy compression into MPI collectives,'' arXiv:2304.03890, 2023.
-\bibitem{kale1993} % VERIFY
-L.~V. Kal\'{e} and S.~Krishnan, ``CHARM++: A portable concurrent object oriented system based on C++,'' in \emph{Proc. OOPSLA}, 1993.
-\bibitem{aditya2017} % VERIFY
+\bibitem{mitra2017} % verified 2026-11-04 (ACM DL)
+S.~Mitra, M.~K. Gupta, S.~Misailovic, and S.~Bagchi, ``Phase-aware optimization in approximate computing,'' in \emph{Proc. CGO}, 2017, pp.~185--196.
+\bibitem{di2016} % verified 2026-11-04 (IEEE Xplore 7516069)
+S.~Di and F.~Cappello, ``Fast error-bounded lossy HPC data compression with SZ,'' in \emph{Proc. IPDPS}, 2016, pp.~730--739, doi: 10.1109/IPDPS.2016.11.
+\bibitem{huang2024} % verified 2026-11-04: published version of arXiv:2304.03890 (C-Coll)
+J.~Huang \emph{et al.}, ``An optimized error-controlled MPI collective framework integrated with lossy compression,'' in \emph{Proc. IPDPS}, 2024, pp.~752--764, doi: 10.1109/IPDPS57955.2024.00072.
+\bibitem{kale1993} % verified 2026-11-04 (dblp)
+L.~V. Kal\'{e} and S.~Krishnan, ``CHARM++: A portable concurrent object oriented system based on C++,'' in \emph{Proc. OOPSLA}, 1993, pp.~91--108, doi: 10.1145/165854.165874.
+\bibitem{aditya2017} % verified 2026-11-04 (dblp)
 K.~Aditya and D.~A. Donzis, ``High-order asynchrony-tolerant finite difference schemes for partial differential equations,'' \emph{J. Comput. Phys.}, vol.~350, pp.~550--572, 2017.
 \bibitem{wiesner2021} P.~Wiesner, I.~Behnke, D.~Scheinert, K.~Gontarska, and L.~Thamsen, ``Let's wait awhile: How temporal workload shifting can reduce carbon emissions in the cloud,'' in \emph{Proc. Middleware}, 2021.
 \bibitem{radovanovic2023} A.~Radovanovi\'{c} \emph{et al.}, ``Carbon-aware computing for datacenters,'' \emph{IEEE Trans. Power Syst.}, vol.~38, no.~2, 2023.
