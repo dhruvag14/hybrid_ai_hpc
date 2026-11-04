@@ -44,8 +44,8 @@ three-node bare-metal cluster of Intel i9-12900 machines, with RAPL energy
 counters, a real grid carbon trace and three validated solvers, \RunsAll{}
 measured runs show the combined system \FullSpMin--\FullSpMax$\times$
 faster than full precision at \FullEnMin--\FullEnMax$\times$ the energy,
-with end-to-end errors below $\FullLinfMax$, and FP32 \BigFPMin--\BigFPMax$\times$
-faster on a four times larger domain. On a uniform grid our FP64 code runs
+with end-to-end errors below $\FullLinfMax$, and FP32 \HugeFPMin--\BigFPMax$\times$
+faster on domains four and 16 times larger. On a uniform grid our FP64 code runs
 at \AmxOursPMin--\AmxOursPMax$\times$ the throughput of AMReX on P-cores;
 AMReX's compile-time FP32 is faster than our bounded run-time precision on
 the normal network, while on the slow network our compressed halos beat it.
@@ -339,7 +339,8 @@ Navier--Stokes (phase one). A second campaign of \RunsNine{} runs on the
 normal network (phase two) adds advection--diffusion at the same
 configuration and, for Sections~\ref{sec:evtol} and~\ref{sec:scale}, a
 $24\times24$ domain (four times larger) for \BigSteps{} steps with three
-seeds. Section~\ref{sec:amrex} adds \AmxRuns{} runs against AMReX on a
+seeds, a $48\times48$ domain (16 times larger) and runs of \LongSteps{}
+steps. Section~\ref{sec:amrex} adds \AmxRuns{} runs against AMReX on a
 uniform grid, and Section~\ref{sec:evns} a third campaign of \NsRuns{}
 long runs. Ratios are paired by seed; $^\circ$ marks a ratio whose
 95\,\% interval of the mean log-ratio includes 1. Errors are end-to-end,
@@ -387,8 +388,9 @@ ranks per node it raises the FP32 speed-up from \PlaceNSFP$\times$ to
 the E-cores do not make the problem faster: the full system at 16 ranks per
 node runs \ScaleFastMin--\ScaleFastMax$\times$ the speed of 8 per node on
 the normal network and \ScaleSlowMin--\ScaleSlowMax$\times$ on the slow
-one, because $144$ blocks over $48$ ranks leave too little work per rank for
-the extra communication.
+one. Too little work per rank is not the cause: with \HugeBlocksRank{}
+blocks per rank on a 16 times larger domain, 16 per node is still slower
+(Section~\ref{sec:scale}); the nodes' memory bandwidth is used up.
 
 Advection--diffusion, the second workload with a guarantee, behaves like
 heat: FP32 blocks are \AdvFPSpMin$\times$ faster, the full system
@@ -492,9 +494,10 @@ either be part of the controller or be off.
 
 \subsection{Larger domain and scaling}\label{sec:scale}
 \begin{table}[t]
-\caption{Larger domains, \BigSteps{} steps, normal network, three seeds:
-FP64 throughput, speed-up over FP64 (paired) and the end bound of the
-carbon-elastic run relative to $M_0$.}
+\caption{Larger domains ($n^2$ blocks of $128^2$ cells), \BigSteps{} steps
+(long: $24^2$, \LongSteps{} steps), normal network, three seeds: FP64
+throughput (Gcell/s), speed-up over FP64 (paired; elastic: carbon-elastic,
+with the bound) and its end bound relative to $M_0$.}
 \label{tab:scale}
 \centering\scriptsize\setlength{\tabcolsep}{3pt}
 \input{generated/fid_tab_scale.tex}
@@ -517,6 +520,26 @@ speed-up grows with the ranks (heat \BigFPHeatFour$\times$ to
 \BigFPHeatSixteen$\times$), because FP32 halves the bytes per cell and gains
 more on E-cores (Table~\ref{tab:cores}). Weak scaling with about twelve blocks per rank shows the
 same.
+
+On the 16 times larger $48\times48$ domain ($6144^2$ base cells,
+\HugeBlocksRank{} blocks per rank at 16 per node), FP32 is
+\HugeFPMin--\HugeFPMax$\times$ faster for heat and advection--diffusion and
+\HugeFPNSMin--\HugeFPNSMax$\times$ for Navier--Stokes, less than on $24^2$
+blocks. More work per rank does not make the E-cores pay: FP64 at 16 per
+node reaches \HugeFlatMin--\HugeFlatMax$\times$ the throughput of 8 per
+node, the full system \HugeEcoreMin--\HugeEcoreMax$\times$. At 16 per node,
+speed placement and q16 halos make the full system
+\HugePlaceMin--\HugePlaceMax$\times$ faster than FP32 alone (Navier--Stokes
+in every seed, the others in two of three); on P-cores only the placer
+falls back to an even split. Runs four times
+longer (\LongSteps{} steps, up to \WallMax\,s) keep the speed-ups of the
+short runs at 16 per node: FP32 \LongFPMin--\LongFPMax$\times$
+(\ShortFPMin--\ShortFPMax$\times$ at \BigSteps{} steps), full
+\LongFullMin--\LongFullMax$\times$ (\ShortFullMin--\ShortFullMax$\times$).
+All \XFiveSixRuns{} runs had the reference's AMR history and the bound held
+in every run that tracked it, but after \LongSteps{} steps it has grown to
+$\LongBoundHeat\,M_0$ (heat) and $\LongBoundAdv\,M_0$
+(advection--diffusion), while the error stays below $\LongLinfMax$.
 
 \subsection{Comparison with AMReX}\label{sec:amrex}
 \begin{table}[t]
@@ -643,9 +666,9 @@ kernel time falls by \DenKernelCut\,\%. All results above use flush to zero.
 
 % ===================================================================
 \section{Threats to Validity}
-The cluster has three nodes, and even on the four times larger domain the
-nodes saturate at four ranks, so we show no scaling beyond that; runs last
-seconds. Three workloads, one perturbation pattern and five carbon windows
+The cluster has three nodes, and even on the 16 times larger domain more
+ranks per node do not help, so we show no scaling beyond that; the longest
+run takes \WallMax\,s. Three workloads, one perturbation pattern and five carbon windows
 from one national trace limit generality. The bound covers monotone explicit
 schemes; for Navier--Stokes we give an estimate from measured
 amplification, which is not a guarantee. The bound grows exponentially

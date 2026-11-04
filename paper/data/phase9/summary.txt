@@ -107,6 +107,48 @@ navier    fp32          592.4           0.77      0.88
 navier    full          593.8           0.77      1.05     
 navier    full-elastic  500.0           0.77      1.06     
 
+== X5 larger domain, 48x48 blocks: throughput (Mcell/s), speed-up paired with fp64
+workload  variant       ppr  blocks  n  Mcell/s  ±95%    speed-up  energy  linf     bound    holds
+advdiff   fp64          8    48x48   3  3045.1   9.1     1.00×     1.00×   0.0e+00  -        -    
+advdiff   fp32          8    48x48   3  4475.3   31.7    1.47×*    0.69×*  2.0e-05  -        -    
+advdiff   full          8    48x48   3  4493.2   16.3    1.48×*    0.70×*  2.0e-05  -        -    
+advdiff   full-elastic  8    48x48   3  3393.4   179.1   1.11×*    0.91×   1.5e-05  5.4e-04  3/3  
+advdiff   fp64          16   48x48   3  1945.3   27.3    1.00×     1.00×   0.0e+00  -        -    
+advdiff   fp32          16   48x48   3  3139.5   9.1     1.61×*    0.58×*  2.0e-05  -        -    
+advdiff   full          16   48x48   3  3517.4   837.8   1.80×*    0.50×*  2.0e-05  -        -    
+advdiff   full-elastic  16   48x48   3  2675.3   91.7    1.38×*    0.67×*  1.5e-05  5.4e-04  3/3  
+heat      fp64          8    48x48   3  3155.8   29.2    1.00×     1.00×   0.0e+00  -        -    
+heat      fp32          8    48x48   3  4580.0   11.2    1.45×*    0.66×*  1.6e-05  -        -    
+heat      full          8    48x48   3  4596.7   9.5     1.46×*    0.66×*  1.6e-05  -        -    
+heat      full-elastic  8    48x48   3  3460.4   174.2   1.10×*    0.86×*  1.2e-05  3.1e-04  3/3  
+heat      fp64          16   48x48   3  2015.2   112.3   1.00×     1.00×   0.0e+00  -        -    
+heat      fp32          16   48x48   3  3178.2   57.0    1.58×*    0.61×*  1.6e-05  -        -    
+heat      full          16   48x48   3  3495.7   1306.9  1.72×*    0.59×*  1.6e-05  -        -    
+heat      full-elastic  16   48x48   3  2835.7   695.8   1.40×*    0.69×   1.2e-05  3.1e-04  3/3  
+navier    fp64          8    48x48   3  400.2    6.5     1.00×     1.00×   0.0e+00  -        -    
+navier    fp32          8    48x48   3  627.4    2.3     1.57×*    0.65×*  2.5e-06  -        -    
+navier    full          8    48x48   3  619.0    2.8     1.55×*    0.67×*  4.5e-06  -        -    
+navier    full-elastic  8    48x48   3  542.1    56.5    1.35×*    0.78×*  4.5e-06  -        -    
+navier    fp64          16   48x48   3  311.9    5.0     1.00×     1.00×   0.0e+00  -        -    
+navier    fp32          16   48x48   3  545.6    5.1     1.75×*    0.57×*  2.5e-06  -        -    
+navier    full          16   48x48   3  607.9    24.2    1.95×*    0.52×*  4.5e-06  -        -    
+navier    full-elastic  16   48x48   3  546.3    93.8    1.75×*    0.57×*  4.5e-06  -        -    
+
+== X6 long runs, 24x24 blocks: throughput (Mcell/s), speed-up paired with fp64
+workload  variant       ppr  blocks  n  Mcell/s  ±95%   speed-up  energy  linf     bound    holds
+advdiff   fp64          16   24x24   3  1997.7   19.5   1.00×     1.00×   0.0e+00  -        -    
+advdiff   fp32          16   24x24   3  3708.1   24.3   1.86×*    0.55×*  2.4e-05  -        -    
+advdiff   full          16   24x24   3  4226.6   333.7  2.12×*    0.47×*  2.4e-05  -        -    
+advdiff   full-elastic  16   24x24   3  3355.1   440.3  1.68×*    0.60×*  1.9e-05  1.3e+04  3/3  
+heat      fp64          16   24x24   3  2010.3   11.7   1.00×     1.00×   0.0e+00  -        -    
+heat      fp32          16   24x24   3  3726.1   15.6   1.85×*    0.55×*  2.7e-05  -        -    
+heat      full          16   24x24   3  4449.8   169.5  2.21×*    0.45×*  2.7e-05  -        -    
+heat      full-elastic  16   24x24   3  3363.7   178.6  1.67×*    0.61×*  2.1e-05  2.5e+02  3/3  
+navier    fp64          16   24x24   3  294.5    4.5    1.00×     1.00×   0.0e+00  -        -    
+navier    fp32          16   24x24   3  544.4    6.1    1.85×*    0.55×*  7.1e-06  -        -    
+navier    full          16   24x24   3  659.5    66.6   2.24×*    0.45×*  1.4e-05  -        -    
+navier    full-elastic  16   24x24   3  537.6    60.9   1.82×*    0.54×*  1.4e-05  -        -    
+
 == X3 certified operation (--tolerance eps, 24x24, 16/node, with q16 halos): FP32 share, met eps, speed-up paired with fp64
 workload  variant     n  FP32 share  first FP32 step  met  end bound/M0  linf     speed-up  energy
 advdiff   fp64        3  0%          -                -    -             0.0e+00  1.00×     1.00× 

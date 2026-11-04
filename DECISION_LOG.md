@@ -518,6 +518,68 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-081 · 2026-11-04 · Larger domain and long runs (x5, x6)
+**Problem:**
+* Runs last seconds, and the largest domain was 24² blocks.
+* Reviewer point 4 asks for a larger domain, where the E-cores and speed
+  placement could show a gain.
+
+**Decision:** two new phase 9 experiments, not part of `all`
+(`./phase9_campaign.sh fast x5,x6`, about 1 h):
+* `x5`: 48 x 48 blocks of 128² (6144² base cells, 16x phase 7), 300 steps,
+  8 and 16 ranks per node, heat / advdiff / navier, the x1 variants
+  (fp64, fp32, full, full-elastic with the bound), 3 seeds.
+  * 4/node would need 192 blocks per rank, so it is left out. Refined
+    blocks keep their identity (their n grows), so the block count stays
+    48².
+* `x6`: 24 x 24 blocks, 16/node, LONG steps (default 1200, 4x x1), same
+  variants and seeds.
+
+**Code:** `MAX_LOCAL_BLOCKS` 96 -> 192, because speed placement gave the
+faster ranks more than 96 of 48² blocks.
+* Bit-identical results (heat FP32 + q16 + bound vs the D-080 binary).
+* Numerics unchanged.
+
+**Other changes:**
+* The phase 9 archive now excludes the `ref_*.bin` files (900 MB at 48²);
+  the analysis does not read them.
+* `scripts/phase9_tables.py` prints X5 / X6 tables.
+
+**Test (WSL):**
+* A 48² Navier run with speed placement at 24 ranks completes.
+* `x6` dry run (24 steps, 1 seed) gives complete tables.
+
+**Cluster result** (`phase9_fast_results_20261104_212421`; x5/x6 rows added
+to `paper/data/phase9/runs.csv`, old x1–x4 rows byte-identical):
+* 108 runs, none failed; every run matched the reference's AMR history, and
+  the bound held in all 36 runs that tracked it.
+* x5, 48²: FP32 is 1.45–1.61× (heat/advdiff) and 1.57–1.75× (NS) faster
+  than FP64, less than at 24² (1.67–2.11×).
+* The E-cores still do not pay at 48 blocks per rank. At 16 vs 8 per node,
+  FP64 runs at 0.64–0.78× and the full system at 0.76–0.98×. So the old
+  "too little work per rank" explanation was wrong; the paper now says
+  memory bandwidth.
+* Speed placement plus q16 at 16 per node is 1.09–1.12× faster than FP32
+  alone:
+  * NS gains in all 3 seeds;
+  * heat and advdiff gain about 1.18× in seeds 1002 and 1003 and nothing in
+    seed 1001 (the first run of each set), so the gain is not significant;
+  * at 8 per node the placer falls back to an even split (about 1.00×).
+* x6, 1200 steps at 16 per node: the speed-ups hold:
+
+  | | 1200 steps | 300 steps |
+  |---|---|---|
+  | FP32 | 1.85–1.86× | 1.87–2.11× |
+  | full | 2.12–2.24× | 2.20–2.38× |
+  | elastic | 1.67–1.82× | |
+
+  The longest run takes 154 s. The bound holds but grows to 2.5e2 M0
+  (heat) and 1.3e4 M0 (advdiff), while the error is at most 2.7e-5.
+* Paper: the scale table gained columns for 48² (8 and 16 per node) and the
+  long runs. Also updated: the scale paragraph, the reason in the
+  placement paragraph, the threats ("longest run 154 s"), the abstract
+  ("four and 16 times larger") and the setup. Still 8 pages.
+
 ### D-080 · 2026-11-04 · Navier-Stokes error evidence: error history, amplification, estimate
 **Problem:** the bound covers monotone schemes only. For Navier-Stokes the
 paper had only the final measured error (reviewer point 4).

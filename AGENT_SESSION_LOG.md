@@ -28,9 +28,13 @@ All tested in WSL:
 * AMReX 26.10 baseline (D-077), kernel buffer swap (D-078), all three
   campaigns re-run, data replaced, AMReX subsection added (D-079; 8 pages,
   page 8 references only).
+* Navier–Stokes error growth and estimate, phase 10 (D-080).
+* 48² domain and 1200-step runs, x5/x6 (D-081). Results:
+  * E-cores still do not pay at 48 blocks per rank;
+  * the speed-ups hold over long runs;
+  * the paper is still 8 pages.
 
 **Not done:**
-* Larger and longer runs; E-core domain; Navier–Stokes error evidence.
 * Venue.
 * Acknowledgements.
 

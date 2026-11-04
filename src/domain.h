@@ -15,7 +15,7 @@
 
 #include <mpi.h>
 
-#define MAX_LOCAL_BLOCKS 96
+#define MAX_LOCAL_BLOCKS 192   /* D-081: 48x48 blocks at 8/node with speed placement (was 96) */
 #define MAX_FIELDS       3
 
 enum Workload { WORKLOAD_HEAT, WORKLOAD_NAVIER, WORKLOAD_ADVDIFF };   /* ADVDIFF: D-072 */

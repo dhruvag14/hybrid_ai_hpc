@@ -39,7 +39,8 @@ def main() -> None:
     tables = []
 
     # ---- x1 / x2: scaling, throughput and paired speed-up over fp64
-    for exp, what in (("x1", "strong scaling, 24x24 blocks"), ("x2", "weak scaling, ~12 blocks per rank")):
+    for exp, what in (("x1", "strong scaling, 24x24 blocks"), ("x2", "weak scaling, ~12 blocks per rank"),
+                      ("x5", "larger domain, 48x48 blocks"), ("x6", "long runs, 24x24 blocks")):
         t = Table(f"{exp}_scaling", f"{exp.upper()} {what}: throughput (Mcell/s), speed-up paired with fp64",
                   ["workload", "variant", "ppr", "blocks", "n", "Mcell/s", "±95%", "speed-up", "energy", "linf", "bound", "holds"])
         for (e, wl, ppr, ms), rs in sorted(g.items(), key=lambda k: (k[0][0], k[0][1], k[0][2])):

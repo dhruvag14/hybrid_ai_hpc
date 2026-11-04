@@ -20,6 +20,11 @@
 #        configuration (12 x 12, 120 steps, 8 and 16/node, 5 seeds); heat
 #        bound re-run (corrected gamma, per-face q16 error, D-073)
 #   val  advection-diffusion grid convergence (64^2 .. 512^2), heat, Ghia
+#   x5   larger domain (D-081): 48 x 48 blocks (6144^2 base cells), STEPS steps,
+#        8 and 16 ranks per node, same workloads and variants as x1
+#   x6   long runs (D-081): 24 x 24 blocks, 16 ranks per node, LONG steps
+#        (environment variable, default 4 x STEPS = 1200)
+#   (x5, x6 are not part of "all": ./phase9_campaign.sh fast x5,x6, ~1 h)
 #
 # Usage (on the master, normal network):
 #   tmux new -s p9
@@ -167,6 +172,18 @@ if has x2; then
     done
 fi
 
+if has x5; then   # larger domain (D-081): 48x48 blocks (4x x1, 16x phase 7); 8 and 16/node only
+    for W in heat advdiff navier; do       # (4/node would need 192 blocks per rank, limit 96)
+        for PPR in 16 8; do scaling x5 "$W" "$PPR" 48; done
+    done
+fi
+
+if has x6; then   # long runs (D-081): 24x24 blocks, LONG steps (default 4x STEPS), 16/node
+    SAVE=$STEPS; STEPS=${LONG:-$((4 * SAVE))}
+    for W in heat advdiff navier; do scaling x6 "$W" 16 24; done
+    STEPS=$SAVE
+fi
+
 if has x1; then
     for W in heat advdiff navier; do
         for PPR in 16 8 4; do scaling x1 "$W" "$PPR" 24; done
@@ -175,5 +192,5 @@ fi
 
 python3 scripts/phase9_tables.py "$OUT" | tee "$OUT/summary.txt"
 TS=$(date +%Y%m%d_%H%M%S)
-tar czf "phase9_${REGIME}_results_$TS.tar.gz" -C "$SCRIPT_DIR/results" "phase9_$REGIME"
+tar czf "phase9_${REGIME}_results_$TS.tar.gz" --exclude="*.bin" -C "$SCRIPT_DIR/results" "phase9_$REGIME"
 echo "[✓] Send back: $SCRIPT_DIR/phase9_${REGIME}_results_$TS.tar.gz"
