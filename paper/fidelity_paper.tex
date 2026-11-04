@@ -605,8 +605,16 @@ leaving between \ChmCommPEMin{} and \ChmCommPEMax{} blocks on a PE. With E-cores
 under the default map, Charm++ runs at \ChmFlatMin--\ChmFlatMax$\times$ its
 8-per-node throughput: they add no memory bandwidth. Our code loses more
 there (\ChmOwnFlatMin--\ChmOwnFlatMax$\times$), and speed placement recovers
-only \ChmSpeedMin--\ChmSpeedMax$\times$ of it; that loss is our
-implementation's, not the hardware's. Compiled for FP32, Charm++ gains
+only \ChmSpeedMin--\ChmSpeedMax$\times$ of it. Most of that loss is two
+global collectives per step, a load gather and a block-table reduction,
+which the balancer and the bound need but a static run does not; they cost
+\SyncMsMin--\SyncMsMax\,ms per step and grow with the ranks. In \SyncRuns{}
+further runs that skip them, with unchanged results, our FP64 reaches
+\SyncNsSmall$\times$ Charm++ at 16 per node on $24^2$ blocks
+(\SyncNsSpeedSmall$\times$ with speed placement) and \SyncNsBig$\times$ on
+$48^2$, where a slower E-core kernel remains, and the full system becomes
+\SyncFullGainMin--\SyncFullGainMax$\times$ faster. All other results include
+these collectives. Compiled for FP32, Charm++ gains
 \ChmFPBigMin--\ChmFPBigMax$\times$ on $48^2$ blocks (\ChmFPCache$\times$ on
 $24^2$ at 8 per node, where the working set fits in L3, as with AMReX); our
 full system, with its bound, reaches \ChmFullBigMin--\ChmFullBigMax$\times$
@@ -735,7 +743,8 @@ tolerance, an estimate for Navier--Stokes that held at every
 checkpoint, and a carbon-aware policy that buys accuracy with clean energy.
 The negative results point to where the next gains are: cost models that
 know a node's memory bandwidth, a bound across refinements that grows as
-slowly as the measured errors do, and halo compression inside the tolerance controller.
+slowly as the measured errors do, halo compression inside the tolerance
+controller, and decisions that need no global collective every step.
 
 \section*{Acknowledgment}
 % TODO(authors): acknowledgements.

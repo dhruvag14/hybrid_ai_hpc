@@ -518,6 +518,85 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-084 · 2026-11-04 · Where our 16-per-node loss goes: per-step global collectives
+**Problem:** Charm++ keeps 0.91–0.99× of its 8-per-node throughput at 16
+per node, and our FP64 only 0.67–0.79× (D-082). Is that the hardware or our
+code?
+
+**Analysis** of the D-082 logs (RANKTAB, our FP64 with even placement, 300
+steps, mean over ranks and 3 trials), in seconds:
+
+| configuration | wall | slowest-rank solve | gather + exec |
+|---|---|---|---|
+| 24², 8 per node | 1.19 | 0.90 | 0.30 |
+| 24², 16 per node | 1.79 | 1.24 (E) | 0.55 (E) |
+| 48², 8 per node | 6.10 | 5.55 | 0.55 |
+| 48², 16 per node | 8.42 | 7.57 (E) | 0.84 (E) |
+
+* gather and exec are two global collectives that run every step, even
+  with `--balancer baseline` and a static placement:
+  * the load `MPI_Allgather` (21 doubles per rank);
+  * `domain_sync_tables`, an `MPI_Allreduce` of 2 × nb + 1 ints.
+* On a run that does not balance they carry nothing. Charm++ has no
+  per-step global synchronisation.
+* At 24² our E-rank solve per substep (2.1 ms) equals Charm++'s whole
+  substep (2.0 ms); the extra is the collectives (about 0.9 ms per
+  substep).
+* At 48² both parts contribute: the E-rank kernel is about 13 % slower than
+  Charm++'s substep, and the collectives add about 1.4 ms per substep.
+
+**Decision (diagnosis switch):** `SLHLB_SYNC_EVERY=K` runs these two
+collectives only every K steps (during warm-up, every step).
+* It is only allowed where they carry nothing: `--balancer baseline`,
+  `--max-level 0`, no `--bound`, fused collectives. Otherwise it prints a
+  warning and is ignored.
+* A rank's own allgather entry is still updated.
+* `charm_campaign.sh fast 3 300 sync` runs slhlb-fp64, slhlb-speed and
+  slhlb-full with and without the collectives (`-ns`, K = 1000), plus
+  charm-fp64: 84 runs.
+
+**WSL test** (12 ranks, 24², 60 steps):
+* With K = 1000 the final field is identical to the per-step run
+  (`--ref-in`: L2 and L∞ error 0).
+* Heat total is identical for baseline, speed and full.
+* `--balancer proposed` refuses the switch.
+* The WSL timings say nothing, because collectives on one machine are
+  cheap.
+
+**Cluster result** (`charm_fast_sync_results_20261104_232216`, copied to
+`paper/data/charm_sync/`; 84 runs, none failed; all 36 `-ns` logs report
+SYNC_EVERY 1000).
+* **Results unchanged:** heat totals are identical between each pair,
+  except the full system at 16 per node on 24². There they differ in the
+  7th digit, as much as between trials with the collectives on: speed
+  placement measures core speeds anew in each run, so the q16 face layout
+  changes.
+* **Cost of the collectives:** 0.8–2.5 ms per step (0.9 ms at 24 ranks on
+  24², 2.5 ms at 48 ranks on 48²).
+* **Throughput relative to Charm++ FP64**, same campaign:
+
+  | configuration | with collectives | without |
+  |---|---|---|
+  | 24², 8 per node, FP64 | 0.97 | 1.25 |
+  | 24², 16 per node, FP64 | 0.68 | 0.96 |
+  | 24², 16 per node, speed placement | 0.71 | 1.12 |
+  | 48², 16 per node, FP64 | 0.79 | 0.87 |
+
+  * On 24² the collectives explain the whole gap to Charm++.
+  * On 48² they explain part of it; a slower E-core kernel remains. Speed
+    placement gains nothing there without the collectives (0.83 → 0.82).
+* **Full system** without the collectives: 1.07–2.78× faster. On 24² at
+  8 per node it is 3.88× Charm++ FP64, because the FP32 working set fits
+  in L3.
+* **Paper:**
+  * The Charm++ paragraph now says where the loss goes, and that all other
+    results include these collectives.
+  * New future work: decisions that need no global collective every step.
+  * Still 9 pages.
+* **Consequence (not done):** the main system could run its decision
+  collectives every K steps. That would change every measured number, so
+  it is not part of this paper's data.
+
 ### D-083 · 2026-11-04 · Charm++ communication-aware balancers
 **Problem:** GreedyLB and RefineLB (D-082) ignore communication by design,
 so a reviewer can say we picked the wrong Charm++ balancers.

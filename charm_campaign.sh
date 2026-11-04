@@ -20,16 +20,20 @@
 #   slhlb-fp64     slhlb_sim, no AMR (--max-level 0), FP64, even placement
 #   slhlb-speed    slhlb_sim, FP64, speed placement
 #   slhlb-full     slhlb_sim, FP32 + speed placement + q16 halos
+#   slhlb-*-ns     the same with SLHLB_SYNC_EVERY=1000: the per-step global
+#                  collectives skipped (D-084 diagnosis)           [set sync]
 #
 # Usage (on the master, after ./charm_setup.sh; inside tmux):
 #   ./charm_campaign.sh fast           # normal network, ~30 min
 #   ./charm_campaign.sh slow           # after network_regime.sh slow
 #   ./charm_campaign.sh fast 3 300 comm   # D-083: communication-aware
 #        balancers (charm-fp64, charm-metis, charm-recbip, slhlb-speed), ~12 min
+#   ./charm_campaign.sh fast 3 300 sync   # D-084: cost of our per-step
+#        collectives (slhlb-* with and without them, charm-fp64), ~12 min
 # Optional 2nd / 3rd / 4th argument: trials (default 3), slhlb steps (default 300;
 # Charm++ runs 2x as many steps, since slhlb_sim does 2 substeps per step;
-# throughput is cell updates / wall time either way), variant set (base or comm).
-# Output: charm_<regime>[_comm]_results_<timestamp>.tar.gz (send it back).
+# throughput is cell updates / wall time either way), variant set (base, comm, sync).
+# Output: charm_<regime>[_comm|_sync]_results_<timestamp>.tar.gz (send it back).
 # ==============================================================================
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,7 +50,8 @@ SEEDS=(1001 1002 1003 1004 1005)
 case $SET in
     base) NAME="charm_$REGIME"; VARIANTS="charm-fp64 charm-greedy0 charm-greedy charm-refine charm-fp32 slhlb-fp64 slhlb-speed slhlb-full" ;;
     comm) NAME="charm_${REGIME}_comm"; VARIANTS="charm-fp64 charm-metis charm-recbip slhlb-speed" ;;
-    *) echo "[!] unknown variant set '$SET' (base or comm)"; exit 1 ;;
+    sync) NAME="charm_${REGIME}_sync"; VARIANTS="charm-fp64 slhlb-fp64 slhlb-fp64-ns slhlb-speed slhlb-speed-ns slhlb-full slhlb-full-ns" ;;
+    *) echo "[!] unknown variant set '$SET' (base, comm or sync)"; exit 1 ;;
 esac
 OUT="$SCRIPT_DIR/results/$NAME"
 BIN="$SCRIPT_DIR/charm_bench/bin"
@@ -56,6 +61,9 @@ for f in "$BIN/charm_heat_fp64" "$BIN/charm_heat_fp32" scripts/slhlb_sim; do
 done
 if [ "$SET" = comm ] && ! grep -aq RecBipartLB "$BIN/charm_heat_fp64"; then
     echo "[!] $BIN/charm_heat_fp64 lacks MetisLB/RecBipartLB: deploy and re-run ./charm_setup.sh"; exit 1
+fi
+if [ "$SET" = sync ] && ! grep -aq SLHLB_SYNC_EVERY scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-084: deploy and rebuild (make -B) first"; exit 1
 fi
 if ! grep -aq series-every scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-080: deploy and rebuild first"; exit 1
@@ -84,13 +92,14 @@ run() {   # run <variant> <ppr> <mside> <trial>
             mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" "$BIN/$ex" \
                 $NCELL $BC $((2 * STEPS)) 10 $lbp 0.2 "${lb[@]}" < /dev/null > "$log" 2>&1 ;;
         slhlb-*)
-            local K=""
-            case $V in
+            local K="" SE=1
+            case $V in *-ns) SE=1000 ;; esac
+            case ${V%-ns} in
                 slhlb-fp64)  K="--balancer baseline" ;;
                 slhlb-speed) K="--balancer baseline --placement speed" ;;
                 slhlb-full)  K="--balancer baseline --carbon-fidelity fp32,fp32,fp32 --placement speed --halo-compress q16" ;;
             esac
-            env SLHLB_FTZ=1 mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" -x SLHLB_FTZ ./scripts/slhlb_sim \
+            env SLHLB_FTZ=1 SLHLB_SYNC_EVERY=$SE mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" -x SLHLB_FTZ -x SLHLB_SYNC_EVERY ./scripts/slhlb_sim \
                 $K --blocks-per-side $MS --block-cells $BC --max-level 0 --workload heat --steps "$STEPS" --seed "$SEED" \
                 < /dev/null > "$log" 2>&1 ;;
     esac

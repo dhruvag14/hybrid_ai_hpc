@@ -905,7 +905,12 @@ static int g_learner = LEARNER_SELECT;     /* D-058: strategy selection by defau
    decision (except hybrid-ai, whose model runs on rank 0), and the "approx
    applied" flag rides on the table sync. 0 = pre-D-050 separate calls. */
 static int g_fused = 1;
-#define EXT 21                         /* doubles per rank in the fused allgather */
+/* D-084 diagnosis: SLHLB_SYNC_EVERY=K runs the per-step global collectives
+   (load allgather, block-table allreduce) only every K steps. Allowed only
+   where they carry nothing: --balancer baseline, --max-level 0, no bound,
+   no carbon-elastic fidelity. 1 (default) = every step, as before. */
+static int g_sync_every = 1;
+#define EXT 21                        /* doubles per rank in the fused allgather */
 static double *g_scratch[MAX_LOCAL_BLOCKS];
 static size_t g_scratch_len[MAX_LOCAL_BLOCKS];
 
@@ -1685,6 +1690,7 @@ int main(int argc, char **argv) {
     const char *hn = getenv("SLHLB_HALO_NOSNAP");
     g_halo_nosnap = (hn && atoi(hn) == 1);
     { const char *ns = getenv("SLHLB_NOSWAP"); if (ns && atoi(ns) == 1) g_kswap = 0; }
+    { const char *se = getenv("SLHLB_SYNC_EVERY"); if (se && atoi(se) > 1) g_sync_every = atoi(se); }
     const char *fz = getenv("SLHLB_FTZ");
     int ftz = !(fz && atoi(fz) == 0);
     g_ftz = ftz;
@@ -1837,8 +1843,15 @@ int main(int argc, char **argv) {
         series_f = fopen(sp, ref_out ? "wb" : "rb");
         if (!series_f) printf("SERIES file %s cannot be opened\n", sp);
     }
+    if (g_sync_every > 1 && (balancer != BALANCER_BASELINE || dom.lmax != 0 || g_bound || !g_fused)) {
+        if (rank == 0) printf("[!] SLHLB_SYNC_EVERY needs --balancer baseline, --max-level 0, no --bound; ignored\n");
+        g_sync_every = 1;
+    }
+    if (rank == 0) printf("METRIC_SYNC_EVERY: %d\n", g_sync_every);
     for (int step = 0; step < num_steps; step++) {
         if (!g_fused || step == WARMUP_STEPS) MPI_Barrier(MPI_COMM_WORLD);   /* fused: only to align the timer */
+        /* D-084: on a static run the collectives below carry nothing; skip them between sync steps */
+        int sync_now = g_sync_every <= 1 || step < WARMUP_STEPS || step % g_sync_every == 0;
         if (step == WARMUP_STEPS) {
             wall_start = MPI_Wtime();
             g_tm_on = 1; g_tm_last = wall_start; g_tm_cur = TM_LOOP;
@@ -2101,7 +2114,8 @@ int main(int argc, char **argv) {
                               ps.err_sum, (double)ps.err_samples, (double)ps.migrations, cycle_t, mine.load_var, mine.mig_time, mine.equiv, mine.tpc,
                               ps.err_k_sum[0], ps.err_k_n[0], ps.err_k_sum[1], ps.err_k_n[1], free_blocks,
                               ps.eff_k_sum[0], ps.eff_k_n[0], ps.eff_k_sum[1], ps.eff_k_n[1]};
-            MPI_Allgather(my, EXT, MPI_DOUBLE, ext, EXT, MPI_DOUBLE, MPI_COMM_WORLD);
+            if (sync_now) MPI_Allgather(my, EXT, MPI_DOUBLE, ext, EXT, MPI_DOUBLE, MPI_COMM_WORLD);
+            else memcpy(ext + rank * EXT, my, sizeof my);   /* D-084: others' entries stay as last gathered */
             double es = 0.0, en = 0.0;
             gathered_migrations = 0;
             for (int r = 0; r < size; r++) {
@@ -2424,7 +2438,8 @@ int main(int argc, char **argv) {
             if (!g_fused) MPI_Bcast(&applied, 1, MPI_INT, approx_src, MPI_COMM_WORLD);
         }
         if (nplan > 0) imb_streak = 0;
-        domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, g_fused ? &applied : NULL);
+        if (sync_now || nplan > 0 || approx_src >= 0)
+            domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, g_fused ? &applied : NULL);
         if (approx_src >= 0) { if (applied) ps.approximations++; else ps.approx_refused++; }
 
         /* --- telemetry */

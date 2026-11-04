@@ -689,6 +689,40 @@ gr = [r for r in CH if r["variant"] in ("charm-greedy0", "charm-greedy")]
 mac("ChmGreedyEmptyMax", str(max(sum(1 for x in chcounts(r) if x == 0) for r in gr)))
 mac("ChmGreedyEmptyRuns", str(sum(1 for r in gr if 0 in chcounts(r))))
 mac("ChmGreedyRuns", str(len(gr)))
+# D-084: the cost of our per-step global collectives (SLHLB_SYNC_EVERY=1000 = "-ns" variants)
+SY = [r for r in csv.DictReader((DATA / "charm_sync" / "runs.csv").open()) if f(r["wall_time"]) and f(r["cell_updates"])]
+SYG = defaultdict(list)
+for r in SY:
+    SYG[(int(r["mside"]), int(r["ppr"]))].append(r)
+
+
+def syratio(c, var, ref="charm-fp64"):
+    by = defaultdict(dict)
+    for r in SYG[c]:
+        by[r["trial"]][r["variant"]] = f(r["cell_updates"]) / f(r["wall_time"])
+    return math.exp(mean(math.log(v[var] / v[ref]) for v in by.values() if var in v and ref in v))
+
+
+def syms(c, v):
+    """wall time saved per step by skipping the collectives, ms (paired by trial)."""
+    by = defaultdict(dict)
+    for r in SYG[c]:
+        by[r["trial"]][r["variant"]] = (f(r["wall_time"]), int(r["steps"]))
+    return mean(1e3 * (x[v][0] - x[v + "-ns"][0]) / x[v][1] for x in by.values() if v in x and v + "-ns" in x)
+
+
+mac("SyncRuns", str(len(SY)))
+mac("SyncFPSixMin", f"{min(syratio((m, 16), 'slhlb-fp64') for m in (24, 48)):.2f}")
+mac("SyncFPSixMax", f"{max(syratio((m, 16), 'slhlb-fp64') for m in (24, 48)):.2f}")
+mac("SyncNsSmall", f"{syratio((24, 16), 'slhlb-fp64-ns'):.2f}"); mac("SyncNsBig", f"{syratio((48, 16), 'slhlb-fp64-ns'):.2f}")
+mac("SyncNsSpeedSmall", f"{syratio((24, 16), 'slhlb-speed-ns'):.2f}")
+mac("SyncNsEight", f"{syratio((24, 8), 'slhlb-fp64-ns'):.2f}")
+mac("SyncFullGainMin", f"{min(syratio(c, 'slhlb-full-ns', 'slhlb-full') for c in SYG):.2f}")
+mac("SyncFullGainMax", f"{max(syratio(c, 'slhlb-full-ns', 'slhlb-full') for c in SYG):.2f}")
+mac("SyncFullNsSmall", f"{syratio((24, 8), 'slhlb-full-ns'):.2f}")
+mss = [syms(c, v) for c in SYG for v in ("slhlb-fp64", "slhlb-full")]
+mac("SyncMsMin", f"{min(mss):.1f}"); mac("SyncMsMax", f"{max(mss):.1f}")
+mac("SyncMsEightSmall", f"{syms((24, 8), 'slhlb-fp64'):.1f}"); mac("SyncMsSixteenBig", f"{syms((48, 16), 'slhlb-fp64'):.1f}")
 mac("ChmRefineMoved", "no" if all(len(set(chcounts(r))) == 1 for r in CH if r["variant"] == "charm-refine") else "yes")
 mac("ChmFieldSame", "yes" if all(len({r["field_max"] for r in CH if r["code"] == "charm" and r["variant"] != "charm-fp32"
                                        and r["mside"] == m}) == 1 for m in ("24", "48")) else "no")
