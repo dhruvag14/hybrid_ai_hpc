@@ -1235,6 +1235,40 @@ static void exchange_overlapped(Domain *d, Block *blocks, double dt, PerfState *
 /* D-078: scalar workloads swap the result buffer in instead of copying it
    back (SLHLB_NOSWAP=1 restores the copy, for the bit-identity check). */
 static int g_kswap = 1;
+
+/* D-080: Navier-Stokes error study.
+   --series-every K  every K steps, the sampled fields are appended to
+                     <ref-out>.series, or compared with <ref-in>.series
+                     (line SERIES step linf l2 rmax);
+   --perturb S:delta at the start of step S, delta * xi is added to every
+                     interior value, xi in [-1, 1] a hash of block id,
+                     field and cell (the same in every decomposition). */
+static int g_series_every = 0, g_perturb_step = -1;
+static double g_perturb_delta = 0.0;
+static int g_perturb_uniform = 0;        /* --perturb S:delta:u adds delta everywhere */
+extern double g_shadow_dmax;
+static double xi_hash(unsigned id, unsigned f, unsigned i, unsigned j) {
+    unsigned long long x = ((unsigned long long)id << 40) ^ ((unsigned long long)f << 32) ^ ((unsigned long long)j << 16) ^ i;
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return (double)(x >> 11) * (2.0 / 9007199254740992.0) - 1.0;
+}
+static void apply_perturbation(Block *blocks, double delta) {
+    for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
+        Block *b = &blocks[i];
+        if (!b->active) continue;
+        block_sync64(b);
+        int n = b->n;
+        size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+        for (int k = 0; k < b->nf; k++)
+            for (int j = 1; j <= n; j++)
+                for (int q = 1; q <= n; q++)
+                    b->f[k * fs + (size_t)j * FSTRIDE(n) + q] += delta * (g_perturb_uniform ? 1.0 : xi_hash((unsigned)b->id, k, q, j));
+        block_sync32(b);
+    }
+}
 static void finish_block(Domain *d, Block *b, int i, double dt, double *block_time, SolverStats *st, PartUpdate fn) {
     double t0 = MPI_Wtime();
     int swap = g_kswap && d->workload != WORKLOAD_NAVIER;
@@ -1406,8 +1440,14 @@ static double *final_fields(const Domain *d, Block *blocks, int rank, int size, 
         double *o = buf + (size_t)k * per;
         o[0] = b->id;
         int n = b->n;
+        size_t fsn = (size_t)FSTRIDE(n) * FSTRIDE(n);
+        double *f64 = NULL;
+        if (b->f32) {                     /* D-080: mid-run samples of FP32 blocks */
+            f64 = malloc((size_t)nfc * fsn * sizeof(double));
+            for (size_t q = 0; q < (size_t)nfc * fsn; q++) f64[q] = b->f32[q];
+        }
         for (int f = 0; f < nfc; f++) {
-            const double *src = b->f + (size_t)f * FSTRIDE(n) * FSTRIDE(n);
+            const double *src = (f64 ? f64 : b->f) + (size_t)f * fsn;
             double *dst = o + 1 + (size_t)f * c * c;
             if (n >= c) {
                 int r = n / c;
@@ -1423,6 +1463,7 @@ static double *final_fields(const Domain *d, Block *blocks, int rank, int size, 
                 for (int j = 0; j < c; j++) memcpy(dst + (size_t)j * c, tmp + (size_t)(j + 1) * FSTRIDE(c) + 1, (size_t)c * sizeof(double));
             }
         }
+        free(f64);
         k++;
     }
     free(tmp);
@@ -1620,6 +1661,12 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--ref-out") && more) ref_out = argv[++i];
         else if (!strcmp(a, "--ref-in") && more) ref_in = argv[++i];
+        else if (!strcmp(a, "--series-every") && more) g_series_every = atoi(argv[++i]);
+        else if (!strcmp(a, "--perturb") && more) {
+            char md = 'r';
+            if (sscanf(argv[++i], "%d:%lf:%c", &g_perturb_step, &g_perturb_delta, &md) < 2) { fprintf(stderr, "--perturb needs STEP:DELTA[:u]\n"); MPI_Abort(MPI_COMM_WORLD, 4); }
+            g_perturb_uniform = (md == 'u');
+        }
         else if (!strcmp(a, "--ablation") && more) {
             const char *v = argv[++i];
             for (int q = 0; q < N_ABLATIONS; q++) if (!strcmp(v, ablation_names[q])) g_ablation = q;
@@ -1783,6 +1830,13 @@ int main(int argc, char **argv) {
     int ci_steps = 0, warmup_migrations = 0;
     SolverStats sstats = {0.0, 0.0};
 
+    FILE *series_f = NULL;
+    if (g_series_every > 0 && rank == 0 && (ref_out || ref_in)) {
+        char sp[1024];
+        snprintf(sp, sizeof sp, "%s.series", ref_out ? ref_out : ref_in);
+        series_f = fopen(sp, ref_out ? "wb" : "rb");
+        if (!series_f) printf("SERIES file %s cannot be opened\n", sp);
+    }
     for (int step = 0; step < num_steps; step++) {
         if (!g_fused || step == WARMUP_STEPS) MPI_Barrier(MPI_COMM_WORLD);   /* fused: only to align the timer */
         if (step == WARMUP_STEPS) {
@@ -1818,6 +1872,7 @@ int main(int argc, char **argv) {
                 domain_sync_tables(&dom, blocks, MAX_LOCAL_BLOCKS, NULL);
         }
 
+        if (step == g_perturb_step) apply_perturbation(blocks, g_perturb_delta);   /* D-080 */
         /* --- perturbation event (scenario input, decomposition-independent) */
         tm_mark(TM_SOLVE);
         if (step > 0 && step % INJECT_INTERVAL == 0) {
@@ -2386,7 +2441,35 @@ int main(int argc, char **argv) {
                 fflush(telemetry);
             }
         }
+        if (g_series_every > 0 && (ref_out || ref_in) && (step + 1) % g_series_every == 0) {   /* D-080 */
+            int c = base_n / 2 < 4 ? 4 : base_n / 2, nfc = (workload == WORKLOAD_NAVIER) ? 2 : 1;
+            double *g = final_fields(&dom, blocks, rank, size, c, nfc);
+            if (rank == 0 && g && series_f) {
+                size_t total = (size_t)dom.nb * nfc * c * c;
+                int s1 = step + 1;
+                if (ref_out) {
+                    fwrite(&s1, sizeof(int), 1, series_f);
+                    fwrite(g, sizeof(double), total, series_f);
+                } else {
+                    int rs = -1;
+                    double *ref = malloc(total * sizeof(double));
+                    if (ref && fread(&rs, sizeof(int), 1, series_f) == 1 && rs == s1 && fread(ref, sizeof(double), total, series_f) == total) {
+                        double dmax = 0.0, rmax = 0.0, num = 0.0, den = 0.0;
+                        for (size_t q = 0; q < total; q++) {
+                            double e = g[q] - ref[q];
+                            num += e * e; den += ref[q] * ref[q];
+                            if (fabs(e) > dmax) dmax = fabs(e);
+                            if (fabs(ref[q]) > rmax) rmax = fabs(ref[q]);
+                        }
+                        printf("SERIES %d %.6e %.6e %.6e\n", s1, rmax > 0.0 ? dmax / rmax : 0.0, den > 0.0 ? sqrt(num / den) : 0.0, rmax);
+                    } else printf("SERIES %d missing\n", s1);
+                    free(ref);
+                }
+            }
+            free(g);
+        }
     }
+    if (series_f) fclose(series_f);
 
     double wall_time = MPI_Wtime() - wall_start;
     tm_mark(TM_LOOP);
@@ -2504,6 +2587,8 @@ int main(int argc, char **argv) {
     double fin_l2 = 0.0, fin_linf = 0.0, fin_rmax = 0.0;
     unsigned long long amr_hash_g = 0;
     MPI_Reduce(&g_amr_hash, &amr_hash_g, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    double shadow_dmax_g = 0.0;
+    MPI_Reduce(&g_shadow_dmax, &shadow_dmax_g, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if (ref_out || ref_in) {
         int c = base_n / 2 < 4 ? 4 : base_n / 2, nfc = (workload == WORKLOAD_NAVIER) ? 2 : 1;
         double *g = final_fields(&dom, blocks, rank, size, c, nfc);
@@ -2686,6 +2771,9 @@ int main(int argc, char **argv) {
             printf("METRIC_FINAL_LINF_ERR: %.6e\n", fin_linf);
         }
         printf("METRIC_AMR_HASH: %016llx\n", amr_hash_g);
+        printf("METRIC_SHADOW_LINF_MAX: %.6e\n", shadow_dmax_g);
+        if (!strcmp(ref_status, "ok") && fin_rmax > 0.0) printf("METRIC_SHADOW_LINF_REL: %.6e\n", shadow_dmax_g / fin_rmax);
+        printf("METRIC_PERTURB: %d %.3e %s\n", g_perturb_step, g_perturb_delta, g_perturb_uniform ? "uniform" : "random");
         if (g_bound) {
             double bmax = 0.0;
             for (int id = 0; id < dom.nb; id++) if (g_eb[id] > bmax) bmax = g_eb[id];

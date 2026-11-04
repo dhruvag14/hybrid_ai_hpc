@@ -518,6 +518,67 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-080 · 2026-11-04 · Navier-Stokes error evidence: error history, amplification, estimate
+**Problem:** the bound covers monotone schemes only. For Navier-Stokes the
+paper had only the final measured error (reviewer point 4).
+
+**Decision:** three new measurements, and an estimate built from them (not
+a guarantee).
+* `--series-every K`: every K steps the sampled fields go to
+  `<ref-out>.series`, or are compared with `<ref-in>.series` (`SERIES step
+  linf l2 rmax`). This gives the history of the end-to-end error, not just
+  its final value.
+  * `final_fields` reads the FP32 working copy of FP32 blocks, so sampling
+    changes nothing in the run.
+* `--perturb S:delta[:u]`: at the start of step S, add delta to every
+  interior value of an FP64 run. The perturbation is either uniform (`u`) or
+  `delta * xi`, where xi is a hash of block, field and cell and so does not
+  depend on the decomposition. Compared with the reference, this measures
+  how much the scheme amplifies an error of FP32 size.
+* `METRIC_SHADOW_LINF_MAX` / `_REL`: the largest one-step FP32 error that
+  the FP64 shadow steps measure (max-norm, the same state as input).
+
+**Estimate:** E(T) ≈ A* · (FP32 steps) · d, where A* is the largest
+amplification measured and d the largest one-step error.
+
+**Test (WSL, 12 ranks):**
+* Without the new options the binary is bit-identical to D-078 (Navier
+  FP32; heat FP32 + q16 + bound).
+* The sampling does not change the run.
+* Navier 12², 160 steps:
+
+| run | measured |
+|---|---|
+| FP32 error | 1.0e-6 at 120 steps, 1.5e-6 at 160, growing about linearly |
+| uniform 1e-7 perturbation | stays 1.0e-7 (A ≈ 1) |
+| 1e-5 perturbation | exactly 100x (linear) |
+| random perturbation | decays |
+| one-step error d | 8.9e-8 |
+| estimate | 1.4e-5 (about 10x the measured error) |
+
+* Heat 160 steps: perturbation preserved (A = 1, as the theory says); the
+  estimate is 1.7e-5 against a measured 4.7e-6, while the guaranteed bound
+  is already 1.4 M0 after refinements.
+
+**Campaign:** `phase10_campaign.sh` (ns12: 960 steps, fp32 / full / four
+perturbations; ns24: 480 steps; ctl: heat, advdiff with the bound),
+16/node, one run per configuration. The seed only picks the carbon window,
+so more seeds would not change the numerics.
+
+**Cluster result (phase10_fast_results_20261104_200128, 12 runs, all with the
+reference AMR history):**
+* Navier FP32: 8.1e-8 after 32 steps, 6.2e-6 after 960 steps (24^2: 3.4e-6
+  after 480), growing about linearly.
+* Amplification: uniform 1.03 (1.02 from step 480), random 0.71, and 1e-5
+  gives the same as 1e-7 (1.000x).
+* Estimate A n d: 21-98x above the measured error at every frame. Heat and
+  advdiff: 6-19x above, while their guaranteed bound reached 1.4e13 and
+  9.4e17 M0 (it held).
+* With q16 halos the error is 2.7e-5, 5.2x below the estimate, which leaves
+  the halo error out.
+* Paper: new subsection sec:evns with Fig. fid_ns; abstract, System,
+  Threats and Conclusion updated. Still 8 pages.
+
 ### D-079 · 2026-11-04 · Re-run with the D-078 kernel; AMReX comparison in the paper
 **Data:** phase 7 (fast 175817, slow 185500), phase 9 (fast 183956) and AMReX
 (fast 184106, slow 185752) re-run with the D-078 binary replace

@@ -53,7 +53,10 @@ The bound held in all \BoundAllRuns{}
 runs that tracked it, \BoundRatioFP--\AdvBoundRatioFP$\times$ above the
 measured error. Given a tolerance, a run starts in full precision and spends
 the error budget late; all \TolRuns{} certified runs met tolerances from
-$10^{-2}$ to $10^{-6}$. Carbon falls by
+$10^{-2}$ to $10^{-6}$. For Navier--Stokes, which the bound does not cover,
+the FP32 error grows linearly, perturbations of FP32 size are amplified at
+most \NsAmpMax$\times$, and an estimate built from these measurements stayed
+above the error throughout. Carbon falls by
 \CarbonFPNS--\CarbonFPHeat\,\% at fixed single precision and by
 \CarbonElHeat\,\% when full precision is kept for clean hours. Classic
 diffusion balancing slows down to \DiffSlowMin$\times$ on the slow network.
@@ -284,7 +287,8 @@ The bound costs one collective per step (merged with the block table when
 the migration engine runs) and reads $M_b$ from the AMR indicator sweep. It holds against the
 FP64 run with the same AMR history; every run reports a hash of its AMR
 events, which we compare with the reference. Navier--Stokes is nonlinear
-and not max-norm non-expansive; there we report measured errors only.
+and not max-norm non-expansive; there we measure how the error grows and
+give an estimate (Section~\ref{sec:evns}).
 
 \subsection{Certified operation}\label{sec:tol}
 The bound turns a tolerance into a run-time decision. Given $\varepsilon$,
@@ -336,7 +340,8 @@ normal network (phase two) adds advection--diffusion at the same
 configuration and, for Sections~\ref{sec:evtol} and~\ref{sec:scale}, a
 $24\times24$ domain (four times larger) for \BigSteps{} steps with three
 seeds. Section~\ref{sec:amrex} adds \AmxRuns{} runs against AMReX on a
-uniform grid. Ratios are paired by seed; $^\circ$ marks a ratio whose
+uniform grid, and Section~\ref{sec:evns} a third campaign of \NsRuns{}
+long runs. Ratios are paired by seed; $^\circ$ marks a ratio whose
 95\,\% interval of the mean log-ratio includes 1. Errors are end-to-end,
 against the FP64 reference.
 
@@ -420,6 +425,45 @@ $\AdvShortBound\,M_0$ after 120 steps but \VacBoundAdv$\,M_0$ after
 \BigSteps{} steps (heat: \VacBoundHeat$\,M_0$), which holds but says
 nothing; on the larger domain it ends at $\BigBoundHeat\,M_0$ (heat) and
 $\BigBoundAdv\,M_0$.
+
+\subsection{Navier--Stokes: error growth and an estimate}\label{sec:evns}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fid_ns.pdf}
+\caption{End-to-end FP32 error against the FP64 reference every 32 steps
+(16 ranks per node), and the estimate $A\,n\,d$ (dashed).}
+\label{fig:ns}
+\end{figure}
+Navier--Stokes is not monotone, so the theorem does not apply. To see
+whether its FP32 error behaves like that of the monotone schemes, a third
+campaign (16 ranks per node, normal network) compares every run with its
+FP64 reference every 32 steps, for \NsSteps{} steps on the $12\times12$
+domain and \NsStepsBig{} on the $24\times24$ one; every run had the
+reference's AMR history. The error grows from $\NsFirst$ after
+\NsFirstStep{} steps to $\NsFinal$ after \NsSteps{} ($\NsFinalBig$ on the
+larger domain), roughly linearly (Fig.~\ref{fig:ns}).
+
+To measure how the scheme propagates an error, we add a perturbation of
+FP32 size, $10^{-7}$ uniform or random per cell, to an FP64 run and follow
+its distance to the reference. A uniform perturbation is amplified at most
+\NsAmpMax$\times$ (\NsAmpMid$\times$ when added half way through), a random
+one shrinks to \NsAmpRand$\times$, and one 100 times larger gives
+\NsLinear$\times$ the same amplification, so the response is linear. In
+practice the scheme is thus close to non-expansive, as heat and
+advection--diffusion are by the theorem (measured: \CtlAmp).
+
+With the largest amplification $A$ and the largest one-step FP32 error $d$
+that the shadow steps measure ($\NsLocal$ of $\max|u|$), the error after $n$
+FP32 steps is estimated as $A\,n\,d$. The estimate held at every frame,
+\NsEstMin--\NsEstMax$\times$ above the measured error (\NsEstFinal$\times$
+at the end). For heat and advection--diffusion the same estimate is
+\CtlEstMin--\CtlEstMax$\times$ above the error, while their guaranteed
+bound, which held, has grown to $\CtlBoundHeat\,M_0$ and
+$\CtlBoundAdv\,M_0$ after \NsSteps{} steps through refinements. The
+estimate is not a guarantee: the amplification is measured for a few
+perturbations, not bounded, and the shadow samples the local error every 16
+steps. It also leaves out the halo compression error; with q16 halos the
+error ends at $\NsFullFinal$, \NsFullEst$\times$ below the estimate.
 
 \subsection{Certified operation}\label{sec:evtol}
 \begin{table}[t]
@@ -603,7 +647,8 @@ The cluster has three nodes, and even on the four times larger domain the
 nodes saturate at four ranks, so we show no scaling beyond that; runs last
 seconds. Three workloads, one perturbation pattern and five carbon windows
 from one national trace limit generality. The bound covers monotone explicit
-schemes; for Navier--Stokes we only measure. The bound grows exponentially
+schemes; for Navier--Stokes we give an estimate from measured
+amplification, which is not a guarantee. The bound grows exponentially
 with the number of refinements, so on long runs with frequent refinement it
 holds but becomes uninformative, and the tolerance controller relies on a
 forecast of that growth. RAPL measures package energy, not the whole node.
@@ -618,10 +663,11 @@ network and hybrid processors what migration could not:
 \FullSpMin--\FullSpMax$\times$ speed and \FullEnSaveMin--\FullEnSaveMax\,\%
 less energy at errors below $\FullLinfMax$, a guaranteed bound for
 monotone schemes that held in every checked run and certifies a user
-tolerance, and a carbon-aware policy that buys accuracy with clean energy.
+tolerance, an estimate for Navier--Stokes that held at every
+checkpoint, and a carbon-aware policy that buys accuracy with clean energy.
 The negative results point to where the next gains are: cost models that
-know a node's memory bandwidth, a bound across refinements that does not
-grow exponentially, and halo compression inside the tolerance controller.
+know a node's memory bandwidth, a bound across refinements that grows as
+slowly as the measured errors do, and halo compression inside the tolerance controller.
 
 \section*{Acknowledgment}
 % TODO(authors): acknowledgements.

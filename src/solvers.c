@@ -443,6 +443,7 @@ int block_make_shadow(Block *b, int mode) {
 }
 
 double g_shadow_last_num = 0.0, g_shadow_last_den = 0.0;
+double g_shadow_dmax = 0.0;      /* D-080: largest one-step FP32 error (max-norm, absolute) */
 static double g_err_scale = 1.0;
 void solver_set_error_scale(double scale) { g_err_scale = scale > 0.0 ? scale : 1.0; }
 
@@ -460,6 +461,7 @@ double block_shadow_error(Block *b, int nfc) {
                                  + F[(size_t)(2 * J) * FSTRIDE(nf) + 2 * I - 1] + F[(size_t)(2 * J) * FSTRIDE(nf) + 2 * I]);
                 size_t q = k * fsc + (size_t)J * FSTRIDE(nc) + I;
                 double c = b->f32 ? (double)b->f32[q] : b->f[q];
+                if (same && fabs(r - c) > g_shadow_dmax) g_shadow_dmax = fabs(r - c);
                 num += (r - c) * (r - c);
                 den += r * r;
             }

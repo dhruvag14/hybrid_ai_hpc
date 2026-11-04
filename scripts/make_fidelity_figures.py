@@ -559,6 +559,72 @@ mac("AmxFullSlowSixteen", f"{ax[('slow', 16, 'slhlb-full')]:.2f}")
 mac("AmxOwnFPMin", f"{min(axratio('fast', p, 'slhlb-fp32', 'slhlb-fp64')[0] for p in (4, 8, 16)):.2f}")
 mac("AmxOwnFPMax", f"{max(axratio('fast', p, 'slhlb-fp32', 'slhlb-fp64')[0] for p in (4, 8, 16)):.2f}")
 
+# phase 10 (D-080): Navier-Stokes error history, amplification, estimate
+P10 = DATA / "phase10"
+R10 = {(r["exp"], r["workload"], r["variant"]): r for r in csv.DictReader((P10 / "runs.csv").open())}
+
+
+def ser10(exp, wl, ms, v):
+    out = []
+    for line in (P10 / f"{exp}_{wl}_{ms}_{v}.log").open():
+        q = line.split()
+        if q[:1] == ["SERIES"] and len(q) == 5:
+            out.append((int(q[1]), float(q[2]), float(q[4])))      # step, linf / rmax, rmax
+    return out
+
+
+def amp10(exp, wl, ms, v):
+    r = R10[(exp, wl, v)]
+    s0, dl = int(r["perturb_step"]), float(r["perturb_delta"])
+    return max(l * rm / dl for s, l, rm in ser10(exp, wl, ms, v) if s > s0)
+
+
+CASES10 = [("ns12", "navier", 12, "fp32"), ("ns24", "navier", 24, "fp32"), ("ctl", "heat", 12, "fp32-bound"),
+           ("ctl", "advdiff", 12, "fp32-bound")]
+PERT10 = {"ns12": ["pu7-8", "pu5-8", "pr7-8", "pu7-mid"], "ns24": ["pu7-8"], "ctl": ["pu7-8"]}
+est10 = {}
+for exp, wl, ms, v in CASES10:
+    A = {p: amp10(exp, wl, ms, p) for p in PERT10[exp]}
+    Astar = max(A.values())
+    d = float(R10[(exp, wl, v)]["shadow_linf_max"])
+    s = ser10(exp, wl, ms, v)
+    rat = [Astar * 2 * st * d / (l * rm) for st, l, rm in s]          # 2 PDE steps per step
+    est10[(exp, wl)] = dict(A=A, Astar=Astar, d=d, s=s, rat=rat)
+fig, ax = plt.subplots(figsize=(3.4, 2.2))
+for (exp, wl, ms, v), c, lab in zip(CASES10[:3], ("#08519c", "#6baed6", "#e6550d"),
+                                    ("NS $12^2$", "NS $24^2$", "heat $12^2$")):
+    e = est10[(exp, wl)]
+    st = [x[0] for x in e["s"]]
+    ax.plot(st, [x[1] for x in e["s"]], color=c, lw=1.0, label=f"{lab}, measured")
+    ax.plot(st, [e["Astar"] * 2 * x[0] * e["d"] / x[2] for x in e["s"]], color=c, lw=0.8, ls="--")
+sf = ser10("ns12", "navier", 12, "full")
+ax.plot([x[0] for x in sf], [x[1] for x in sf], color="#08519c", lw=0.6, ls=":", label="NS $12^2$, q16 halos")
+ax.plot([], [], color="k", lw=0.8, ls="--", label="estimate")
+ax.set_yscale("log"); ax.set_xlabel("step"); ax.set_ylabel("max-norm error / max $|T|$")
+ax.legend(fontsize=5.5, ncol=2, loc="lower right"); ax.grid(lw=0.3, alpha=0.5)
+fig.tight_layout(); fig.savefig(FIG / "fid_ns.pdf"); plt.close(fig)
+ns = [est10[("ns12", "navier")], est10[("ns24", "navier")]]
+mac("NsSteps", R10[("ns12", "navier", "fp32")]["steps"]); mac("NsStepsBig", R10[("ns24", "navier", "fp32")]["steps"])
+mac("NsFinal", tsci(ns[0]["s"][-1][1])); mac("NsFinalBig", tsci(ns[1]["s"][-1][1]))
+mac("NsFirst", tsci(ns[0]["s"][0][1])); mac("NsFirstStep", str(ns[0]["s"][0][0]))
+mac("NsAmpMax", f"{max(e['Astar'] for e in ns):.2f}"); mac("NsAmpRand", f"{ns[0]['A']['pr7-8']:.2f}")
+mac("NsAmpMid", f"{ns[0]['A']['pu7-mid']:.2f}")
+mac("NsLinear", f"{amp10('ns12', 'navier', 12, 'pu5-8') / amp10('ns12', 'navier', 12, 'pu7-8'):.3f}")
+mac("NsLocal", tsci(max(float(R10[(e, 'navier', 'fp32')]['shadow_linf_rel']) for e in ('ns12', 'ns24'))))
+mac("NsEstMin", f"{min(min(e['rat']) for e in ns):.0f}"); mac("NsEstMax", f"{max(max(e['rat']) for e in ns):.0f}")
+mac("NsEstFinal", f"{ns[0]['rat'][-1]:.0f}")
+hc = est10[("ctl", "heat")]; ac = est10[("ctl", "advdiff")]
+mac("CtlEstMin", f"{min(min(hc['rat']), min(ac['rat'])):.0f}"); mac("CtlEstMax", f"{max(max(hc['rat']), max(ac['rat'])):.0f}")
+mac("CtlAmp", f"{max(hc['Astar'], ac['Astar']):.2f}")
+mac("CtlBoundHeat", tsci(float(R10[("ctl", "heat", "fp32-bound")]["bound_rel"])))
+mac("CtlBoundAdv", tsci(float(R10[("ctl", "advdiff", "fp32-bound")]["bound_rel"])))
+mac("CtlMeasHeat", tsci(hc["s"][-1][1]))
+mac("CtlBoundHolds", "yes" if all(R10[("ctl", w, "fp32-bound")]["bound_holds"] == "1" for w in ("heat", "advdiff")) else "no")
+mac("NsFullFinal", tsci(sf[-1][1]))
+mac("NsFullEst", f"{ns[0]['Astar'] * 2 * sf[-1][0] * ns[0]['d'] / (sf[-1][1] * sf[-1][2]):.1f}")
+mac("NsAmrAll", "yes" if all(r["amr_match"] == "1" for r in R10.values()) else "no")
+mac("NsRuns", str(len(R10)))
+
 # advection-diffusion validation
 va = {}
 for n in (16, 32, 64, 128):

@@ -61,6 +61,7 @@ INCLUDE_FILES = [
     "anomaly_check.sh",
     "phase7_campaign.sh",
     "phase9_campaign.sh",
+    "phase10_campaign.sh",
     "amrex_setup.sh",
     "amrex_campaign.sh",
     "deploy_cluster.sh",
