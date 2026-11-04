@@ -57,12 +57,12 @@ double solver_dt(const Domain *d, int n_max) {
 #define HEAT_CELL(i, j) do {                                                                          \
         real c = AT(T, n, i, j);                                                                         \
         real lap = AT(T, n, i - 1, j) + AT(T, n, i + 1, j) + AT(T, n, i, j - 1) + AT(T, n, i, j + 1) - (real)4 * c; \
-        out[OUT(j) + ((i) - 1)] = c + r * lap;                                                        \
+        AT(out, n, i, j) = c + r * lap;                                                               \
     } while (0)
 #define ADV_CELL(i, j) do {                                                                           \
         real c = AT(T, n, i, j);                                                                      \
         real lap = AT(T, n, i - 1, j) + AT(T, n, i + 1, j) + AT(T, n, i, j - 1) + AT(T, n, i, j + 1) - (real)4 * c; \
-        out[OUT(j) + ((i) - 1)] = c + r * lap - cx * (c - AT(T, n, i - 1, j)) - cy * (c - AT(T, n, i, j - 1)); \
+        AT(out, n, i, j) = c + r * lap - cx * (c - AT(T, n, i - 1, j)) - cy * (c - AT(T, n, i, j - 1)); \
     } while (0)
 #define NSV_CELL(i, j) do {                                                                           \
         real uc = AT(u, n, i, j), vc = AT(v, n, i, j);                                                   \
@@ -110,6 +110,14 @@ static void nsp_##SFX(const R *restrict u, const R *restrict v, const R *restric
 }                                                                                                     \
 static void put_##SFX(R *restrict F, const R *restrict out, int n) {   /* scratch -> interior */     \
     for (int j = 1; j <= n; j++) memcpy(&AT(F, n, 1, j), out + OUT(j), (size_t)n * sizeof(R));        \
+}                                                                                                     \
+static void putg_##SFX(R *restrict F, const R *restrict out, int n) {  /* same, ghost layout (D-078) */ \
+    for (int j = 1; j <= n; j++) memcpy(&AT(F, n, 1, j), &AT(out, n, 1, j), (size_t)n * sizeof(R));    \
+}                                                                                                     \
+static void ring_copy_##SFX(R *restrict to, const R *restrict from, int n) {  /* ghost ring only */     \
+    memcpy(&AT(to, n, 0, 0), &AT(from, n, 0, 0), (size_t)FSTRIDE(n) * sizeof(R));                      \
+    memcpy(&AT(to, n, 0, n + 1), &AT(from, n, 0, n + 1), (size_t)FSTRIDE(n) * sizeof(R));              \
+    for (int j = 1; j <= n; j++) { AT(to, n, 0, j) = AT(from, n, 0, j); AT(to, n, n + 1, j) = AT(from, n, n + 1, j); } \
 }
 DEFINE_KERNELS(double, d)
 DEFINE_KERNELS(float, f)
@@ -137,21 +145,46 @@ static void ring_to64(Block *b, int k) {
     for (int j = 2; j <= n - 1; j++) { AT(F, n, 1, j) = AT(G, n, 1, j); AT(F, n, n, j) = AT(G, n, n, j); }
 }
 
-size_t solver_scratch(const Block *b) { return (size_t)2 * b->n * b->n; }
+/* Scalar workloads (one field): a whole field buffer in the block's layout,
+   so it can be swapped in (D-078); FP32 blocks: as many floats. Navier-Stokes:
+   two fields without ghosts, copied back. */
+size_t solver_scratch(const Block *b) {
+    size_t fs = (size_t)FSTRIDE(b->n) * FSTRIDE(b->n);
+    if (b->nf == 1) return b->f32 ? (fs + 1) / 2 : fs;
+    return (size_t)2 * b->n * b->n;
+}
+
+void solver_commit_swap(Block *b, double **alt, size_t *alt_len) {
+    int n = b->n;
+    size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
+    if (b->f32) {
+        float *nw = (float *)*alt, *old = b->f32;
+        ring_copy_f(nw, old, n);                 /* ghosts stay what they were */
+        b->f32 = nw;
+        *alt = (double *)old; *alt_len = fs * sizeof(float) / sizeof(double);
+        ring_to64(b, 0);
+    } else {
+        double *nw = *alt, *old = b->f;
+        ring_copy_d(nw, old, n);
+        b->f = nw;
+        *alt = old; *alt_len = fs;
+    }
+}
 
 void heat_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part) {
     int n = b->n;
     double dx = cell_dx(d, n), r = HEAT_KAPPA * dt / (dx * dx);
+    int noput = part & PART_NOPUT;
+    part &= ~PART_NOPUT;
     if (b->f32) {
         if (part != PART_INTERIOR) ghosts_to32(b);
         heat_f(b->f32, (float *)out, n, (float)r, part);
         if (part == PART_INTERIOR) return;
-        put_f(b->f32, (float *)out, n);
-        ring_to64(b, 0);
+        if (!noput) { putg_f(b->f32, (float *)out, n); ring_to64(b, 0); }
     } else {
         heat_d(b->f, out, n, r, part);
         if (part == PART_INTERIOR) return;
-        put_d(b->f, out, n);
+        if (!noput) putg_d(b->f, out, n);
     }
     if (st) st->cells += (double)n * n;
 }
@@ -167,16 +200,17 @@ void adv_update_part(const Domain *d, Block *b, double dt, SolverStats *st, doub
     int n = b->n;
     double r, cx, cy;
     solver_adv_coeffs(d, n, dt, &r, &cx, &cy);
+    int noput = part & PART_NOPUT;
+    part &= ~PART_NOPUT;
     if (b->f32) {
         if (part != PART_INTERIOR) ghosts_to32(b);
         adv_f(b->f32, (float *)out, n, (float)r, (float)cx, (float)cy, part);
         if (part == PART_INTERIOR) return;
-        put_f(b->f32, (float *)out, n);
-        ring_to64(b, 0);
+        if (!noput) { putg_f(b->f32, (float *)out, n); ring_to64(b, 0); }
     } else {
         adv_d(b->f, out, n, r, cx, cy, part);
         if (part == PART_INTERIOR) return;
-        put_d(b->f, out, n);
+        if (!noput) putg_d(b->f, out, n);
     }
     if (st) st->cells += (double)n * n;
 }
@@ -299,28 +333,38 @@ double solver_refine_threshold(const Domain *d) {
 /* Max undivided difference of field data F (any precision, stride n+2). */
 #define INDICATOR(F)                                                                     \
     for (int k = 0; k < nk; k++)                                                         \
-        for (int j = 1; j <= n; j++)                                                     \
+        for (int j = 1; j <= n; j++) {                                                   \
+            const size_t q0 = k * fs + (size_t)j * FSTRIDE(n);                           \
+            _Pragma("omp simd reduction(max:mx)")                                        \
+            for (int i = 1; i < n; i++) {                                                \
+                double g = fabs((double)F[q0 + i + 1] - (double)F[q0 + i]);             \
+                mx = g > mx ? g : mx;                                                    \
+            }                                                                            \
+            if (j < n) {                                                                 \
+                _Pragma("omp simd reduction(max:mx)")                                    \
+                for (int i = 1; i <= n; i++) {                                           \
+                    double g = fabs((double)F[q0 + i + FSTRIDE(n)] - (double)F[q0 + i]); \
+                    mx = g > mx ? g : mx;                                                \
+                }                                                                        \
+            }                                                                            \
+        }
+#define FIELDMAX(F)                                                                      \
+    for (int k = 0; k < b->nf; k++)                                                      \
+        for (int j = 1; j <= n; j++) {                                                   \
+            const size_t q0 = k * fs + (size_t)j * FSTRIDE(n);                           \
+            _Pragma("omp simd reduction(max:ma)")                                        \
             for (int i = 1; i <= n; i++) {                                               \
-                size_t q = k * fs + (size_t)j * FSTRIDE(n) + i;                          \
-                double c = F[q];                                                         \
-                if (i < n) { double g = fabs(F[q + 1] - c); if (g > mx) mx = g; }        \
-                if (j < n) { double g = fabs(F[q + FSTRIDE(n)] - c); if (g > mx) mx = g; } \
-            }
+                double a = fabs((double)F[q0 + i]);                                      \
+                ma = a > ma ? a : ma;                                                    \
+            }                                                                            \
+        }
 
 double solver_indicator_max(const Domain *d, const Block *b, double *maxabs) {
     int n = b->n, nk = (d->workload != WORKLOAD_NAVIER) ? 1 : 2;
     size_t fs = (size_t)FSTRIDE(n) * FSTRIDE(n);
     double mx = 0.0, ma = 0.0;
-    for (int k = 0; k < b->nf; k++)
-        for (int j = 1; j <= n; j++)
-            for (int i = 1; i <= n; i++) {
-                size_t q = k * fs + (size_t)j * FSTRIDE(n) + i;
-                double c = b->f32 ? (double)b->f32[q] : b->f[q];
-                if (fabs(c) > ma) ma = fabs(c);
-                if (k >= nk) continue;
-                if (i < n) { double g = fabs((b->f32 ? (double)b->f32[q + 1] : b->f[q + 1]) - c); if (g > mx) mx = g; }
-                if (j < n) { double g = fabs((b->f32 ? (double)b->f32[q + FSTRIDE(n)] : b->f[q + FSTRIDE(n)]) - c); if (g > mx) mx = g; }
-            }
+    if (b->f32) { INDICATOR(b->f32) FIELDMAX(b->f32) }
+    else        { INDICATOR(b->f) FIELDMAX(b->f) }
     *maxabs = ma;
     return mx;
 }

@@ -24,9 +24,13 @@ All tested in WSL:
 **Then:**
 * Cluster runs of phase 9 (x1–x4, val), then x3b without q16 (D-076).
 * Paper revised from the data (7 pages).
+* Bibliography verified online; related work widened (climate and PDE codes).
+* AMReX 26.10 baseline (D-077), kernel buffer swap (D-078), all three
+  campaigns re-run, data replaced, AMReX subsection added (D-079; 8 pages,
+  page 8 references only).
 
 **Not done:**
-* Bibliography entries marked VERIFY.
+* Larger and longer runs; E-core domain; Navier–Stokes error evidence.
 * Venue.
 * Acknowledgements.
 

@@ -36,6 +36,7 @@ INCLUDE_DIRS = [
     "analysis",
     "docs",
     "data",          # real carbon-intensity trace (required at run time)
+    "amrex_bench",   # AMReX heat baseline sources (D-077)
 ]
 
 INCLUDE_FILES = [
@@ -60,6 +61,8 @@ INCLUDE_FILES = [
     "anomaly_check.sh",
     "phase7_campaign.sh",
     "phase9_campaign.sh",
+    "amrex_setup.sh",
+    "amrex_campaign.sh",
     "deploy_cluster.sh",
     "watch_cluster.sh",
     "package_cluster.py",
@@ -74,7 +77,7 @@ INCLUDE_FILES = [
 
 TEXT_SUFFIXES = {".c", ".h", ".cpp", ".py", ".sh", ".md", ".txt", ".csv", ".json", ".tex", ""}
 EXCLUDE_SUFFIXES = {".pyc", ".o", ".so", ".tmp"}
-EXCLUDE_DIRS = {"__pycache__", ".git", "venv", "libtorch", "build",
+EXCLUDE_DIRS = {"__pycache__", ".git", "venv", "libtorch", "build", "bin", "tmp_build_dir",
                 "onnxruntime-linux-x64-1.16.3", "onnxruntime-linux-x64-1.18.0"}
 EXCLUDE_FILES = {"slhlb_sim", "test_zoltan_wrapper", "test_zoltan_real",
                  "workload1_convergence", "workload1_poisson_test"}

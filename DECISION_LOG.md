@@ -518,6 +518,130 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-079 · 2026-11-04 · Re-run with the D-078 kernel; AMReX comparison in the paper
+**Data:** phase 7 (fast 175817, slow 185500), phase 9 (fast 183956) and AMReX
+(fast 184106, slow 185752) re-run with the D-078 binary replace
+`paper/data/phase7`, `phase9`, `amrex`; the old sets are kept in
+`paper/data/pre_d078/`.
+* **Numerics unchanged:** validation logs differ only in wall time; every
+  bound held, with the reference AMR history. The phase 7 q16 bound ratio is
+  now 189x (was 784x, a pre-D-073 binary), equal to phase 9.
+* **Timing changes that changed the text:**
+  * FP32 blocks alone, slow network, heat 8/node: 0.97x (was > 1), so "FP32
+    faster in every setting" is gone.
+  * SL-HLB migration on P-cores: 0.86-1.20x.
+  * FP64 throughput from 4 to 8 ranks/node: 1.02-1.08x, and at 16/node
+    0.66-0.80x (was "flat", 0.93-1.00).
+  * Block cost model: heat 1.16x slower than average-block (was not
+    significant).
+  * Bound tracking costs 18 % (was 9 %), because the kernel is faster.
+* **AMReX (uniform 3072^2 heat, 3 trials, paired by trial), relative to
+  AMReX FP64:**
+
+| | normal 4 | normal 8 | normal 16 | slow 4 | slow 8 | slow 16 |
+|---|---|---|---|---|---|---|
+| AMReX FP32 | 4.03 | 4.52 | 3.37 | 1.94 | 1.92 | 1.94 |
+| ours FP64 | 1.06 | 0.90 | 0.70 | 1.18 | 1.06 | 0.69 |
+| ours FP32 | 1.98 | 1.56 | 1.24 | 1.15 | 1.06 | 0.69 |
+| ours full | 2.13 | 1.91 | 1.41 | 2.31 | 1.91 | 0.93 |
+
+  * AMReX FP32 beats ours on the normal network: its FP32 working set fits
+    in L3, and our FP32 blocks keep the FP64 field plus the shadow step.
+  * Ours (q16) beats AMReX FP32 on the slow network at 4 and 8 per node.
+
+**Paper:**
+* new subsection `sec:amrex` with `tab:amrex`, built from the `Amx*` macros
+  in `make_fidelity_figures.py`;
+* AMReX cited in the abstract, introduction, related work and threats
+  (zhang2019, checked against the JOSS page);
+* the bound paragraphs merged, since both phases now use the same bound;
+* the scaling, migration, overheads and "which knob" texts revised.
+
+The build is 8 pages: page 8 holds references 17-30.
+
+### D-078 · 2026-11-04 · Kernel buffer swap and vectorised AMR indicator; campaigns re-run
+**Decision:**
+* **Buffer swap:** the scalar kernels (heat, advdiff) write their result
+  straight into a second buffer in the block's own layout. `PART_NOPUT` plus
+  `solver_commit_swap()` then make that buffer the block's field (FP32
+  blocks: the FP32 working copy) and hand the old one back as the next
+  scratch. Before, the kernel wrote to a scratch buffer per block that was
+  copied back (`put_d` / `put_f`).
+  * The ghost ring is copied over, so every reader sees exactly the old data.
+  * Navier–Stokes keeps the copy.
+* **Indicator:** the AMR indicator and the field maximum of the bound are
+  branch-free and vectorised: the same maxima, in another order.
+* **Uniform grid:** with `--max-level 0` (and no bound), the indicator is
+  skipped.
+* **Switch:** `SLHLB_NOSWAP=1` restores the copy.
+* **Guards:** the campaign scripts refuse a binary without D-078.
+
+**Why (D-077):** on the cluster, our FP64 ran at 0.43–0.52× the throughput of
+AMReX on the same problem.
+* The kernel (1.76 s per rank) was slower than AMReX's whole run (1.33 s).
+* The indicator sweep took another 0.4 s.
+
+**Check (WSL, 4 ranks, 8², 40 steps, 10 configurations):** final fields,
+AMR hash, bound, tolerance metrics, FP32 steps and heat total are
+bit-identical to the phase 9 binary, with swap and with `SLHLB_NOSWAP=1`.
+* The configurations: heat FP64, full + bound, elastic, tolerance; advdiff
+  FP64, FP32 + q16 + bound; migration engine; diffusion; Navier FP32;
+  uniform grid.
+* Only the halo bytes of the migrating runs differ, because their migration
+  counts follow measured timings.
+* Runs are 1.4–2.1× faster.
+
+**Uniform 3072², 12 ranks (WSL):**
+
+| | before (Gcell/s) | after (Gcell/s) | AMReX (Gcell/s) |
+|---|---|---|---|
+| FP64 | 0.80 | 1.59–1.66 | 1.81 |
+| FP32 | 1.25 | 2.05–2.29 | 3.67 |
+
+* So FP64 is now 0.9× AMReX.
+* FP32 is left with the FP64 shadow step every 16 steps (our measured local
+  error) and the conversions of the ghost ring.
+
+**Consequence:** every measured number of phases 7 and 9 and of the AMReX
+comparison comes from the old kernel, so all three campaigns are re-run
+with this binary, into fresh result folders.
+
+### D-077 · 2026-11-04 · AMReX baseline: same heat problem in an established framework
+**Decision:**
+* `amrex_bench/heat/main.cpp` implements the same FTCS kernel the idiomatic
+  AMReX way (MultiFab, ParallelFor, FillBoundary; boxes on a space-filling
+  curve).
+* It is built with AMReX 26.10 by GNU make, in FP64 and in FP32
+  (`PRECISION=FLOAT`). In AMReX, FP32 is the whole program, fixed at compile
+  time.
+* `amrex_setup.sh` builds it on the master and copies it to the workers.
+* `amrex_campaign.sh <regime>` runs it against `slhlb_sim --max-level 0`
+  (uniform grid), both on 3072² cells in 128² boxes at 4, 8 and 16 ranks per
+  node.
+* Variants: amrex-fp64, amrex-fp32, slhlb-fp64, slhlb-fp32, slhlb-full.
+
+**Why:** a reviewer will ask whether our FP64 baseline is competitive with an
+established framework.
+
+**WSL test** (12 ranks oversubscribed, 3072², 100 steps):
+
+| code | FP64 Gcell/s | FP32 Gcell/s | FP32 gain |
+|---|---|---|---|
+| AMReX | 1.90 | 3.33 | 1.75× |
+| slhlb_sim | 0.80–0.85 | 1.25 | 1.47× |
+
+* So AMReX is about 2.2× faster per cell in FP64.
+* The FP32 gain is a property of the kernel, not of a slow baseline: it is
+  at least as large in AMReX.
+* **Where our time goes** (RANKTAB):
+  * The kernel writes into a scratch buffer that `put_d` / `put_f` then copy
+    back into the block, which doubles the memory traffic of a memory-bound
+    kernel. AMReX swaps two MultiFabs instead.
+  * The AMR indicator sweep runs every step even with `--max-level 0`
+    (about 15 % of the loop).
+* Not changed yet: changing the kernel would change every measured baseline
+  of phases 7 and 9.
+
 ### D-076 · 2026-11-04 · Phase 9 results; x3b: tolerance without q16
 **Cluster results (phase9_fast_results_20261104_153216, includes the 14:51 run):**
 * **x3 missed every eps <= 1e-3 even with 0 % FP32:** the variants used q16

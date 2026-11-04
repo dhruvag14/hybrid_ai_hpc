@@ -1232,9 +1232,14 @@ static void exchange_overlapped(Domain *d, Block *blocks, double dt, PerfState *
     ps->comm_time += MPI_Wtime() - tc;
 }
 
+/* D-078: scalar workloads swap the result buffer in instead of copying it
+   back (SLHLB_NOSWAP=1 restores the copy, for the bit-identity check). */
+static int g_kswap = 1;
 static void finish_block(Domain *d, Block *b, int i, double dt, double *block_time, SolverStats *st, PartUpdate fn) {
     double t0 = MPI_Wtime();
-    fn(d, b, dt, st, scratch_for(i, b), g_overlap ? PART_RING : PART_ALL);
+    int swap = g_kswap && d->workload != WORKLOAD_NAVIER;
+    fn(d, b, dt, st, scratch_for(i, b), (g_overlap ? PART_RING : PART_ALL) | (swap ? PART_NOPUT : 0));
+    if (swap) solver_commit_swap(b, &g_scratch[i], &g_scratch_len[i]);
     emulate_slow(t0);
     block_time[i] += MPI_Wtime() - t0;
 }
@@ -1632,6 +1637,7 @@ int main(int argc, char **argv) {
        denormals per block every 8 steps. */
     const char *hn = getenv("SLHLB_HALO_NOSNAP");
     g_halo_nosnap = (hn && atoi(hn) == 1);
+    { const char *ns = getenv("SLHLB_NOSWAP"); if (ns && atoi(ns) == 1) g_kswap = 0; }
     const char *fz = getenv("SLHLB_FTZ");
     int ftz = !(fz && atoi(fz) == 0);
     g_ftz = ftz;
@@ -1916,6 +1922,7 @@ int main(int argc, char **argv) {
             if (!b->active) continue;
             b->amr_t = 0.0;                              /* coarse blocks skip the indicator */
             if (b->approx && b->approx_kind != APPROX_FP32) { b->bound_m_ok = 0; continue; }
+            if (dom.lmax == 0 && b->level == 0 && !g_bound) continue;   /* uniform grid: nothing to decide (D-078) */
             double ta = MPI_Wtime();                     /* indicator time per block (D-063) */
             double ind, mabs = 0.0;
             if (g_bound) {                               /* max |field| in the same pass (D-065) */

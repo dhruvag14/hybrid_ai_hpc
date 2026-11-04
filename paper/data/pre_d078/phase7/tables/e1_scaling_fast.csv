@@ -1,0 +1,15 @@
+workload,variant,8/node s,16/node s,16 vs 8
+heat,fp64,1.519,1.391,1.09×
+heat,diffusion,1.979,1.390,1.42×
+heat,slhlb-mig,1.182,1.628,0.73×
+heat,fp32,0.808,0.750,1.08×
+heat,fp32-speed,0.806,0.750,1.07×
+heat,full,0.808,0.816,0.99×
+heat,full-elastic,1.099,1.042,1.06×
+navier,fp64,3.592,4.110,0.87×
+navier,diffusion,5.010,3.942,1.27×
+navier,slhlb-mig,3.153,3.979,0.79×
+navier,fp32,2.128,2.484,0.86×
+navier,fp32-speed,2.126,2.218,0.96×
+navier,full,2.138,2.222,0.96×
+navier,full-elastic,2.597,2.574,1.01×

@@ -1,0 +1,16 @@
+regime ppr variant       n  Gcell/s  vs amrex-fp64
+fast     4 amrex-fp32    3   17.123          4.03x
+fast     4 amrex-fp64    3    4.254          1.00x
+fast     4 slhlb-fp32    3    8.405          1.98x
+fast     4 slhlb-fp64    3    4.527          1.06x
+fast     4 slhlb-full    3    9.057          2.13x
+fast     8 amrex-fp32    3   23.939          4.52x
+fast     8 amrex-fp64    3    5.295          1.00x
+fast     8 slhlb-fp32    3    8.265          1.56x
+fast     8 slhlb-fp64    3    4.760          0.90x
+fast     8 slhlb-full    3   10.118          1.91x
+fast    16 amrex-fp32    3   15.316          3.38x
+fast    16 amrex-fp64    3    4.532          1.00x
+fast    16 slhlb-fp32    3    5.610          1.24x
+fast    16 slhlb-fp64    3    3.182          0.70x
+fast    16 slhlb-full    3    6.376          1.41x

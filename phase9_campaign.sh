@@ -38,13 +38,16 @@ REGIME=${1:-fast}
 EXPS=${2:-all}
 NSEED=${3:-3}
 STEPS=${4:-300}
-[ "$EXPS" = all ] && EXPS="x4,val,x3,x2,x1"
+[ "$EXPS" = all ] && EXPS="x4,val,x3,x3b,x2,x1"
 SEEDS=(1001 1002 1003 1004 1005 1006 1007 1008)
 OUT="$SCRIPT_DIR/results/phase9_$REGIME"
 mkdir -p "$OUT"
 if [ ! -x scripts/slhlb_sim ]; then echo "[!] scripts/slhlb_sim missing: deploy the package first"; exit 1; fi
 if ! grep -aq advdiff scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-072 (no advdiff): rebuild with make"; exit 1
+fi
+if ! grep -aq SLHLB_NOSWAP scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-078 (kernel without buffer swap): deploy and rebuild first"; exit 1
 fi
 has() { case ",$EXPS," in *",$1,"*) return 0 ;; esac; return 1; }
 metric() { grep -m1 "^$1:" "$2" | awk '{print $2}'; }

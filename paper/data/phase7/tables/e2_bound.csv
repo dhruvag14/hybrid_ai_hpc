@@ -1,7 +1,7 @@
 variant,ppr,n,valid,holds,AMR=,linf mean,linf max,bound mean,bound/linf
-elastic-bound (fast),8,5,5,5,5,2.8e-06,3.6e-06,2.0e-04,65
-fp32-bound (fast),8,5,5,5,5,3.7e-06,3.7e-06,3.1e-04,82
-fp32q16-bound (fast),8,5,5,5,5,5.0e-06,5.0e-06,4.0e-03,784
-elastic-bound (fast),16,5,5,5,5,2.8e-06,3.6e-06,2.0e-04,65
-fp32-bound (fast),16,5,5,5,5,3.7e-06,3.7e-06,3.1e-04,82
-fp32q16-bound (fast),16,5,5,5,5,5.0e-06,5.0e-06,4.0e-03,784
+elastic-bound (fast),8,5,5,5,5,2.8e-06,3.6e-06,2.0e-04,66
+fp32-bound (fast),8,5,5,5,5,3.7e-06,3.7e-06,3.2e-04,84
+fp32q16-bound (fast),8,5,5,5,5,5.0e-06,5.0e-06,9.5e-04,189
+elastic-bound (fast),16,5,5,5,5,2.8e-06,3.6e-06,2.0e-04,66
+fp32-bound (fast),16,5,5,5,5,3.7e-06,3.7e-06,3.2e-04,84
+fp32q16-bound (fast),16,5,5,5,5,5.0e-06,5.0e-06,9.5e-04,189

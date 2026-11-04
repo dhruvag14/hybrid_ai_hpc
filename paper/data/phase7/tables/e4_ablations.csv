@@ -1,6 +1,6 @@
 comparison,workload,n,ratio,meaning
-fp32-bound vs fp32-nobound (fast),heat,3,1.09×*,wall with / without --bound
-mig-blocks vs mig-legacy (fast),heat,3,1.12×,wall block / legacy plan model
-fp64-ftz vs fp64-noftz (fast),navier,3,0.97×,wall FTZ on / off
-mig-blocks vs mig-legacy (fast),navier,3,0.88×,wall block / legacy plan model
-calibration,all,180,0.008 s,start-up cost of --placement speed
+fp32-bound vs fp32-nobound (fast),heat,3,1.18Ã—*,wall with / without --bound
+mig-blocks vs mig-legacy (fast),heat,3,1.16Ã—*,wall block / legacy plan model
+fp64-ftz vs fp64-noftz (fast),navier,3,0.96Ã—,wall FTZ on / off
+mig-blocks vs mig-legacy (fast),navier,3,1.27Ã—,wall block / legacy plan model
+calibration,all,120,0.007 s,start-up cost of --placement speed

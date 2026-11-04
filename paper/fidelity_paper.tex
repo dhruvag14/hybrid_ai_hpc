@@ -45,7 +45,11 @@ counters, a real grid carbon trace and three validated solvers, \RunsAll{}
 measured runs show the combined system \FullSpMin--\FullSpMax$\times$
 faster than full precision at \FullEnMin--\FullEnMax$\times$ the energy,
 with end-to-end errors below $\FullLinfMax$, and FP32 \BigFPMin--\BigFPMax$\times$
-faster on a four times larger domain. The bound held in all \BoundAllRuns{}
+faster on a four times larger domain. On a uniform grid our FP64 code runs
+at \AmxOursPMin--\AmxOursPMax$\times$ the throughput of AMReX on P-cores;
+AMReX's compile-time FP32 is faster than our bounded run-time precision on
+the normal network, while on the slow network our compressed halos beat it.
+The bound held in all \BoundAllRuns{}
 runs that tracked it, \BoundRatioFP--\AdvBoundRatioFP$\times$ above the
 measured error. Given a tolerance, a run starts in full precision and spends
 the error budget late; all \TolRuns{} certified runs met tolerances from
@@ -105,24 +109,38 @@ nodes, included in the bound.
 \end{enumerate}
 Everything is measured on bare metal: run time, RAPL energy per node, carbon
 from a recorded UK grid trace, and the end-to-end error against an FP64
-reference run with the same AMR history. We also report three negative
+reference run with the same AMR history, and we compare throughput with
+AMReX~\cite{zhang2019} on the same cluster. We also report three negative
 results, which we consider as useful as the positive ones.
 
 % ===================================================================
 \section{Related Work}
 \textbf{Mixed precision.} Lower precision for speed is established in
-numerical linear algebra, usually recovering FP64 accuracy by iterative
-refinement~\cite{baboulin2009}, and tools search for the cheapest precision
+numerical linear algebra~\cite{higham2022,abdelfattah2021}, usually
+recovering FP64 accuracy by iterative refinement~\cite{baboulin2009}, and tools search for the cheapest precision
 per variable that passes a test~\cite{rubio2013}. Classical rounding-error
 analysis~\cite{higham2002} gives a priori bounds per operation. We combine
 such a bound with the stability of an explicit scheme to obtain an
 end-to-end guarantee that is updated online, and we use precision as a
-run-time fidelity knob rather than a compile-time choice.
+run-time fidelity knob rather than a compile-time choice, which is how
+AMR frameworks such as AMReX~\cite{zhang2019} offer single precision.
+
+\textbf{Reduced precision in PDE and climate codes.} Weather and climate
+models have moved to lower precision: ECMWF's IFS forecasts in single
+precision with comparable skill and about 40\,\% less run
+time~\cite{vana2017}, forecasts have been benchmarked on emulated inexact
+hardware~\cite{duben2014}, ocean models are searched variable by variable
+for the precision each tolerates~\cite{tinto2019}, and 16-bit arithmetic is
+viable in a shallow-water model with error mitigation~\cite{klower2020}.
+Lattice Boltzmann solvers run with FP32 or 16-bit storage at nearly FP64
+accuracy~\cite{lehmann2022}. These codes fix the precision before the run
+and validate it by comparison with FP64 runs; we change it per block during
+the run and guarantee the end-to-end error for monotone schemes.
 
 \textbf{Approximate computing.} Loop perforation and related
 techniques~\cite{sidiroglou2011,mittal2016} trade accuracy for time, usually
 validated by testing on inputs; budgets can be split over program
-phases~\cite{mitra2017}. Our budget is spent at run time and, for heat, is
+phases~\cite{mitra2017}. Our budget is spent at run time and, for monotone schemes, is
 guaranteed rather than estimated.
 
 \textbf{Lossy compression.} Error-bounded compressors such as SZ~\cite{di2016}
@@ -317,7 +335,8 @@ Navier--Stokes (phase one). A second campaign of \RunsNine{} runs on the
 normal network (phase two) adds advection--diffusion at the same
 configuration and, for Sections~\ref{sec:evtol} and~\ref{sec:scale}, a
 $24\times24$ domain (four times larger) for \BigSteps{} steps with three
-seeds. Ratios are paired by seed; $^\circ$ marks a ratio whose
+seeds. Section~\ref{sec:amrex} adds \AmxRuns{} runs against AMReX on a
+uniform grid. Ratios are paired by seed; $^\circ$ marks a ratio whose
 95\,\% interval of the mean log-ratio includes 1. Errors are end-to-end,
 against the FP64 reference.
 
@@ -341,8 +360,9 @@ ranks per node.}
 \subsection{Main comparison}\label{sec:main}
 Fig.~\ref{fig:e1} and Table~\ref{tab:e1} compare the configurations. FP32
 blocks alone are \FPFastMin--\FPFastMax$\times$ faster on the normal network
-with end-to-end errors up to $\FPLinfMax$. On the slow network they gain only
-\FPSlowMin--\FPSlowMax$\times$, because communication dominates; adding q16
+with end-to-end errors up to $\FPLinfMax$. On the slow network they gain at
+most \FPSlowMax$\times$, and nothing for heat at 8 ranks per node
+(\FPSlowMin$\times$), because communication dominates; adding q16
 halos between nodes restores \FullSpSlowMin--\FullSpSlowMax$\times$. The
 full system (FP32, speed placement, q16 halos) is the fastest or tied in
 every setting, \FullSpMin--\FullSpMax$\times$ faster than FP64, at
@@ -352,7 +372,7 @@ Migration-based balancing does poorly. Diffusion makes up to \DiffMovesMax{}
 moves per run and collapses to \DiffSlowMin--\DiffSlowMax$\times$ on the slow
 network at 8 ranks per node. Our earlier migration engine, which values each
 move with the block's measured cost, the destination core's speed and the
-halo traffic it adds, gains \MigEightMin--\MigEightMax$\times$ on P-cores
+halo traffic it adds, reaches \MigEightMin--\MigEightMax$\times$ on P-cores
 only and \MigSixteenMin--\MigSixteenMax$\times$ with E-cores
 (Section~\ref{sec:negative}).
 
@@ -386,16 +406,14 @@ held, the run had the reference's AMR history, and the measured error
 stayed below the bound (Fig.~\ref{fig:bound}). The bound is on average
 \BoundRatioFP$\times$ above the measured error with FP32 blocks,
 \BoundRatioEl$\times$ with carbon-elastic fidelity and \BoundRatioQ$\times$
-with q16 halos, whose worst-case quantization error dominates. Most of the
+with q16 halos, whose decoded quantization error dominates. Most of the
 gap is worst-case rounding: the bound assumes every rounding error lines up,
 while real ones largely cancel. Tracking the bound cost
 \BoundOverhead\,\% of the run time for heat at 16 ranks per node.
 
-In phase two, with the corrected heat constant and the decoded halo error,
-heat's bound is \HeatBoundRatioNine$\times$ above the measured error
-(\HeatBoundRatioQNine$\times$ with q16 halos) and advection--diffusion's
-\AdvBoundRatioFP$\times$ (\AdvBoundRatioQ$\times$); all \BoundRunsNine{}
-runs held with the reference's AMR history. The bound has a real limit:
+For advection--diffusion (phase two) the bound is \AdvBoundRatioFP$\times$
+above the measured error (\AdvBoundRatioQ$\times$ with q16 halos); all
+\BoundRunsNine{} runs of phase two held with the reference's AMR history. The bound has a real limit:
 every refinement can double it, so it grows exponentially with the number
 of refinements. On the $12\times12$ domain the advection--diffusion bound is
 $\AdvShortBound\,M_0$ after 120 steps but \VacBoundAdv$\,M_0$ after
@@ -446,13 +464,41 @@ with mixed cores (Section~\ref{sec:main}). The carbon-elastic system with
 the bound is \BigElMin--\BigElMax$\times$ faster. Most of the gap to static
 FP32 is FP64 in clean hours, bought for a smaller error and bound: FP32
 throughout with the bound reaches \TolAllHeatSp$\times$ for heat
-(Table~\ref{tab:tol}, separate runs). Throughput hardly grows with ranks:
-from 4 to 16 ranks per node, FP64 reaches \FlatMin--\FlatMax$\times$ the
-throughput, so the nodes are saturated at four ranks, as expected of
-memory-bound kernels. The FP32 speed-up grows with the ranks (heat
-\BigFPHeatFour$\times$ to \BigFPHeatSixteen$\times$), because FP32 halves the
-bytes per cell. Weak scaling with about twelve blocks per rank shows the
+(Table~\ref{tab:tol}, separate runs). Throughput does not grow with ranks:
+from 4 to 8 ranks per node FP64 gains a factor of only
+\FlatEightMin--\FlatEightMax, so the nodes are saturated at four ranks, as
+expected of memory-bound kernels, and at 16 per node, where the E-cores join
+with an even split, it falls to \FlatMin--\FlatMax$\times$. The FP32
+speed-up grows with the ranks (heat \BigFPHeatFour$\times$ to
+\BigFPHeatSixteen$\times$), because FP32 halves the bytes per cell and gains
+more on E-cores (Table~\ref{tab:cores}). Weak scaling with about twelve blocks per rank shows the
 same.
+
+\subsection{Comparison with AMReX}\label{sec:amrex}
+\begin{table}[t]
+\caption{Uniform heat problem ($\AmxCells^2$ cells in $128^2$ boxes, no AMR),
+\AmxTrials{} trials: AMReX~26.10 FP64 throughput and throughput relative to
+it, paired by trial.}
+\label{tab:amrex}
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\input{generated/fid_tab_amrex.tex}
+\end{table}
+To place our code, we ran the same FTCS heat problem in AMReX~\cite{zhang2019}
+(\texttt{MultiFab}, \texttt{ParallelFor}, \texttt{FillBoundary}), on the
+same nodes and boxes, with AMR off in both (Table~\ref{tab:amrex}). Our FP64
+code runs at \AmxOursPMin--\AmxOursPMax$\times$ AMReX's throughput on
+P-cores and \AmxOursSixteen$\times$ with E-cores. AMReX compiled for FP32 is
+\AmxFPMin--\AmxFPMax$\times$ faster than its FP64 on the normal network,
+more than the halved bytes explain: its FP32 working set (about 25\,MB per
+node) fits in the 30\,MB L3 cache. Our FP32 blocks gain only
+\AmxOwnFPMin--\AmxOwnFPMax$\times$ over our FP64, because they keep their
+FP64 field for the halo exchange and for the shadow step that measures the
+error every 16 steps; that is the price of a per-block, run-time choice with
+a measured error and a bound, against a whole-program, compile-time one
+without either. On the slow network the picture turns: AMReX FP32 gains only
+\AmxFPSlowMin--\AmxFPSlowMax$\times$, while our full system, with q16 halos,
+reaches \AmxFullSlowFour$\times$ and \AmxFullSlowEight$\times$ AMReX FP64 at
+4 and 8 ranks per node (\AmxFullSlowSixteen$\times$ with E-cores).
 
 \subsection{Carbon versus accuracy}
 \begin{figure*}[t]
@@ -488,18 +534,22 @@ and becomes a lower-resolution run (errors of $10^{-2}$ to $10^{-1}$).
 Table~\ref{tab:e4} lists the costs of the mechanisms. Tracking the bound
 costs \BoundOverhead\,\% for heat, whose kernel is cheap, so the bookkeeping
 weighs more than it would for heavier kernels. The start-up calibration
-takes \CalibMs\,ms. On whole runs, flushing denormals and the block-level
-cost model of the migration engine make no significant difference at this
-size; their effect is on single ranks (Section~\ref{sec:negative}).
+takes \CalibMs\,ms. On whole runs, flushing denormals makes no significant
+difference at this size; its effect is on single ranks
+(Section~\ref{sec:negative}). The block-level cost model of the migration
+engine makes heat runs \CostModelHeat$\times$ slower than a model that
+assumes average blocks, and makes no significant difference for
+Navier--Stokes.
 
 % ===================================================================
 \section{Which Knob When}
 The measurements suggest simple rules for a runtime on such a cluster.
-(i)~Single precision is the knob to use first: it was faster in every
-setting, by \FPFastMin--\FPFastMax$\times$ on the normal network, at
-end-to-end errors of about $10^{-6}$, and for heat with a guaranteed bound.
+(i)~Single precision is the knob to use first: it was
+\FPFastMin--\FPFastMax$\times$ faster on the normal network, at
+end-to-end errors of about $10^{-6}$, and for heat and advection--diffusion
+with a guaranteed bound.
 (ii)~When the network is slow, compress the halos between nodes: there,
-FP32 blocks alone gain only \FPSlowMin--\FPSlowMax$\times$, while FP32 with
+FP32 blocks alone gain \FPSlowMin--\FPSlowMax$\times$, while FP32 with
 q16 halos gains \FullSpSlowMin--\FullSpSlowMax$\times$. (iii)~Place by
 measured speed only when the cores differ by more than a factor of two;
 otherwise the calibration spread is noise. (iv)~Spend clean energy on
@@ -558,7 +608,8 @@ with the number of refinements, so on long runs with frequent refinement it
 holds but becomes uninformative, and the tolerance controller relies on a
 forecast of that growth. RAPL measures package energy, not the whole node.
 The slow network is emulated with traffic control, and phase two ran on the
-normal network only.
+normal network only. The AMReX comparison covers one uniform heat problem,
+with a driver we wrote.
 
 % ===================================================================
 \section{Conclusion}
@@ -584,12 +635,28 @@ B.~M, D.~Agrawal, C.~Ajmera, A.~Jain, and N.~Das, ``Self-learning hybrid load ba
 \bibitem{devine2002} K.~Devine, E.~Boman, R.~Heaphy, B.~Hendrickson, and C.~Vaughan, ``Zoltan data management services for parallel dynamic applications,'' \emph{Comput. Sci. Eng.}, vol.~4, no.~2, pp.~90--97, 2002.
 \bibitem{teresco2006} J.~D. Teresco, K.~D. Devine, and J.~E. Flaherty, ``Partitioning and dynamic load balancing for the numerical solution of partial differential equations,'' in \emph{Numerical Solution of Partial Differential Equations on Parallel Computers}, Springer, 2006, pp.~55--88.
 \bibitem{aluru1997} S.~Aluru and F.~Sevilgen, ``Parallel domain decomposition and load balancing using space-filling curves,'' in \emph{Proc. HiPC}, 1997, pp.~230--235.
+\bibitem{zhang2019} % verified 2026-11-04 (JOSS page)
+W.~Zhang \emph{et al.}, ``AMReX: A framework for block-structured adaptive mesh refinement,'' \emph{J. Open Source Softw.}, vol.~4, no.~37, art.~1370, 2019, doi: 10.21105/joss.01370.
 \bibitem{baboulin2009} % verified 2026-11-04 (doi 10.1016/j.cpc.2008.11.005)
 M.~Baboulin, A.~Buttari, J.~Dongarra, J.~Kurzak, J.~Langou, J.~Langou, P.~Luszczek, and S.~Tomov, ``Accelerating scientific computations with mixed precision algorithms,'' \emph{Comput. Phys. Commun.}, vol.~180, no.~12, pp.~2526--2533, 2009, doi: 10.1016/j.cpc.2008.11.005.
 \bibitem{rubio2013} % verified 2026-11-04 (ACM, 9 authors)
 C.~Rubio-Gonz\'{a}lez \emph{et al.}, ``Precimonious: Tuning assistant for floating-point precision,'' in \emph{Proc. SC}, 2013, art.~27, doi: 10.1145/2503210.2503296.
 \bibitem{higham2002} % verified 2026-11-04 (ISBN 978-0-89871-521-7)
 N.~J. Higham, \emph{Accuracy and Stability of Numerical Algorithms}, 2nd~ed. SIAM, 2002.
+\bibitem{higham2022} % verified 2026-11-04 (Cambridge Core)
+N.~J. Higham and T.~Mary, ``Mixed precision algorithms in numerical linear algebra,'' \emph{Acta Numer.}, vol.~31, pp.~347--414, 2022, doi: 10.1017/S0962492922000022.
+\bibitem{abdelfattah2021} % verified 2026-11-04 (ICL / ORNL records)
+A.~Abdelfattah \emph{et al.}, ``A survey of numerical linear algebra methods utilizing mixed-precision arithmetic,'' \emph{Int. J. High Perform. Comput. Appl.}, vol.~35, no.~4, pp.~344--369, 2021, doi: 10.1177/10943420211003313.
+\bibitem{vana2017} % verified 2026-11-04 (ECMWF, library record)
+F.~V\'{a}\v{n}a, P.~D\"{u}ben, S.~Lang, T.~Palmer, M.~Leutbecher, D.~Salmond, and G.~Carver, ``Single precision in weather forecasting models: An evaluation with the IFS,'' \emph{Mon. Weather Rev.}, vol.~145, no.~2, pp.~495--502, 2017, doi: 10.1175/MWR-D-16-0228.1.
+\bibitem{duben2014} % verified 2026-11-04
+P.~D. D\"{u}ben and T.~N. Palmer, ``Benchmark tests for numerical weather forecasts on inexact hardware,'' \emph{Mon. Weather Rev.}, vol.~142, no.~10, pp.~3809--3829, 2014, doi: 10.1175/MWR-D-14-00110.1.
+\bibitem{tinto2019} % verified 2026-11-04 (GMD)
+O.~Tint\'{o}~Prims, M.~C. Acosta, A.~M. Moore, M.~Castrillo, K.~Serradell, A.~Cort\'{e}s, and F.~J. Doblas-Reyes, ``How to use mixed precision in ocean models: Exploring a potential reduction of numerical precision in NEMO 4.0 and ROMS 3.6,'' \emph{Geosci. Model Dev.}, vol.~12, no.~7, pp.~3135--3148, 2019, doi: 10.5194/gmd-12-3135-2019.
+\bibitem{klower2020} % verified 2026-11-04 (PMC 7685161)
+M.~Kl\"{o}wer, P.~D. D\"{u}ben, and T.~N. Palmer, ``Number formats, error mitigation, and scope for 16-bit arithmetics in weather and climate modeling analyzed with a shallow water model,'' \emph{J. Adv. Model. Earth Syst.}, vol.~12, no.~10, art.~e2020MS002246, 2020, doi: 10.1029/2020MS002246.
+\bibitem{lehmann2022} % verified 2026-11-04 (Phys. Rev. E record)
+M.~Lehmann \emph{et al.}, ``Accuracy and performance of the lattice Boltzmann method with 64-bit, 32-bit, and customized 16-bit number formats,'' \emph{Phys. Rev. E}, vol.~106, no.~1, art.~015308, 2022, doi: 10.1103/PhysRevE.106.015308.
 \bibitem{sidiroglou2011} S.~Sidiroglou-Douskos, S.~Misailovic, H.~Hoffmann, and M.~Rinard, ``Managing performance vs. accuracy trade-offs with loop perforation,'' in \emph{Proc. ESEC/FSE}, 2011, pp.~124--134.
 \bibitem{mittal2016} S.~Mittal, ``A survey of techniques for approximate computing,'' \emph{ACM Comput. Surv.}, vol.~48, no.~4, art.~62, 2016.
 \bibitem{mitra2017} % verified 2026-11-04 (ACM DL)

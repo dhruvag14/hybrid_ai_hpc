@@ -46,6 +46,9 @@ OUT="$SCRIPT_DIR/results/phase7_$REGIME"
 mkdir -p "$OUT"
 if [ ! -x scripts/slhlb_sim ]; then echo "[!] scripts/slhlb_sim missing: deploy the package first"; exit 1; fi
 has() { case ",$EXPS," in *",$1,"*) return 0 ;; esac; return 1; }
+if ! grep -aq SLHLB_NOSWAP scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-078 (kernel without buffer swap): deploy and rebuild first"; exit 1
+fi
 metric() { grep -m1 "^$1:" "$2" | awk '{print $2}'; }
 
 CSV="$OUT/runs.csv"

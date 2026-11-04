@@ -58,7 +58,13 @@ void ns_pressure_update(const Domain *d, Block *b, double dt, SolverStats *st);
    PART_RING after it completes (writes the result back); PART_ALL = both.
    out must hold solver_scratch(b) doubles and stay the same between parts. */
 enum { PART_ALL = 0, PART_INTERIOR = 1, PART_RING = 2 };
+/* D-078: | PART_NOPUT on the last part of a scalar (heat / advdiff) update
+   leaves the result in out (same layout as the block, ghost ring included)
+   instead of copying it back; solver_commit_swap() then makes out the
+   block's field buffer and hands the old one back as the next scratch. */
+enum { PART_NOPUT = 4 };
 size_t solver_scratch(const Block *b);
+void   solver_commit_swap(Block *b, double **alt, size_t *alt_len);
 void   heat_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
 void   adv_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
 void   ns_velocity_update_part(const Domain *d, Block *b, double dt, SolverStats *st, double *out, int part);
