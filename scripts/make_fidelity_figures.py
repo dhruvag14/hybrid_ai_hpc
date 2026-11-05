@@ -680,6 +680,8 @@ mac("ChmFlatMin", f"{min(th((m, 16), 'charm-fp64') / th((m, 8), 'charm-fp64') fo
 mac("ChmFlatMax", f"{max(th((m, 16), 'charm-fp64') / th((m, 8), 'charm-fp64') for m in (24, 48)):.2f}")
 mac("ChmOwnFlatMin", f"{min(th((m, 16), 'slhlb-fp64') / th((m, 8), 'slhlb-fp64') for m in (24, 48)):.2f}")
 mac("ChmOwnFlatMax", f"{max(th((m, 16), 'slhlb-fp64') / th((m, 8), 'slhlb-fp64') for m in (24, 48)):.2f}")
+mac("ChmSpeedSixMin", f"{min(chratio(c, 'slhlb-speed')[0] for c in P16):.2f}")   # D-087: vs Charm++ FP64
+mac("ChmSpeedSixMax", f"{max(chratio(c, 'slhlb-speed')[0] for c in P16):.2f}")
 mac("ChmSpeedMin", f"{min(chratio(c, 'slhlb-speed', 'slhlb-fp64')[0] for c in P16):.2f}")
 mac("ChmSpeedMax", f"{max(chratio(c, 'slhlb-speed', 'slhlb-fp64')[0] for c in P16):.2f}")
 gr16 = [r for r in CH if r["variant"] in ("charm-greedy0", "charm-greedy") and r["ppr"] == "16"]

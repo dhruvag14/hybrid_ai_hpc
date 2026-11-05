@@ -40,8 +40,11 @@ LONG=${2:-960}
 K=${3:-32}
 PPR=16
 OUT="$SCRIPT_DIR/results/phase10_$REGIME"
-mkdir -p "$OUT"
+fresh_results_dir "$OUT"   # D-085: new binary -> fresh folder
 if [ ! -x scripts/slhlb_sim ]; then echo "[!] scripts/slhlb_sim missing: deploy the package first"; exit 1; fi
+if ! grep -aq -- "--sync-every" scripts/slhlb_sim || ! grep -aq METRIC_BOUND_EXCHANGE scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-086 (decisions every step or bound table reduced): deploy and rebuild (make -B) first"; exit 1
+fi
 if ! grep -aq series-every scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-080 (no --series-every): deploy and rebuild first"; exit 1
 fi

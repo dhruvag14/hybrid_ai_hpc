@@ -31,10 +31,13 @@ MS=24; BC=128; NCELL=$((MS * BC))
 SEEDS=(1001 1002 1003 1004 1005)
 OUT="$SCRIPT_DIR/results/amrex_$REGIME"
 BIN="$SCRIPT_DIR/amrex_bench/bin"
-mkdir -p "$OUT"
+fresh_results_dir "$OUT"   # D-085: new binary -> fresh folder
 for f in "$BIN/amrex_heat_fp64" "$BIN/amrex_heat_fp32" scripts/slhlb_sim; do
     [ -x "$f" ] || { echo "[!] $f missing: run ./amrex_setup.sh (and deploy) first"; exit 1; }
 done
+if ! grep -aq -- "--sync-every" scripts/slhlb_sim || ! grep -aq METRIC_BOUND_EXCHANGE scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-086 (decisions every step or bound table reduced): deploy and rebuild (make -B) first"; exit 1
+fi
 if ! grep -aq SLHLB_NOSWAP scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-078 (kernel without buffer swap): deploy and rebuild first"; exit 1
 fi

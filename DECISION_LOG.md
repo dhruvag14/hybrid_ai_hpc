@@ -518,6 +518,256 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-087 · 2026-11-05 · All campaigns re-run on the D-086 binary; paper data swapped
+**Archives**, run one after another from 09:13 to 15:43 (checked from the file
+times; no campaign overlapped another):
+
+| archive | runs | notes |
+|---|---|---|
+| phase9 `..._143014` | 518 | AMR 100 %, bound 334/334 |
+| phase7 fast `..._143944` | 254 | AMR matched except coarse/el-c, as at K = 1; bound 63/63 |
+| phase7 slow `..._154111` | 140 | AMR 100 %, bound 10/10 |
+| phase10 `..._144722` | 12 | AMR 100 % |
+| amrex fast / slow | 45 + 45 | |
+| charm fast `..._150420` | 96 | **invalid for our side**, see below |
+
+* Every slhlb log reports `SYNC_EVERY: 8`; every bound log reports
+  `BOUND_EXCHANGE`.
+* No run failed.
+* **phase9:** ran `all` twice on the same binary, then `x5,x6`, so the CSV
+  has 928 rows.
+  * Kept: the second `all` (rows 411–820, whose logs are in the archive)
+    plus `x5,x6`, 518 rows.
+  * The two `all` runs agree: wall-time ratio 0.996 (90 % of pairs within
+    ±7 %); final errors identical in 406 of 410 (the other 4 are speed
+    placement).
+* **charm:** the 36 slhlb runs ran at K = 1.
+  * `charm_campaign.sh` set `SLHLB_SYNC_EVERY=1` for every non-`-ns` slhlb
+    variant, since D-084.
+  * Fixed: unset by default (binary default 8); `-ns` sets 1000; the `sync`
+    set's comparison variants set 1.
+  * The Charm++ runs are valid; our side must be re-run.
+  * Until then the Charm++ section's "ours" numbers are the old K = 1 runs.
+
+**Data:** the previous data of phase7, phase9, phase10, amrex and charm is in
+`paper/data/pre_d085/`. New CSVs and logs are in place. `charm_comm` and
+`charm_sync` are unchanged: Charm++-only rows, and the D-084 diagnosis at
+K = 1 on purpose.
+
+**Changes in the paper's numbers** (100 macros changed):
+* FP64 is 1.1–2.0× faster, so FP32 speed-ups over FP64 shrink a little:
+  * phase 7: FP32 1.75–1.97× (was 1.88–2.17×); full system 1.88–2.52×
+    (was 1.66–2.64×);
+  * the slow network's full system improves: 1.92–2.52× (was 1.66–2.06×).
+* **AMReX:** our FP64 is now 1.11–1.22× AMReX on P-cores (was 0.90–1.06×)
+  and 0.96× with E-cores (was 0.70×). On the slow network our full system is
+  3.14–4.58× AMReX FP64 (was 0.93–2.31×).
+* **Carbon-elastic with the bound, heat, 12² domain:** 1.02–1.03× FP64
+  (K = 1: 1.26–1.67×). The bound's per-step neighbour exchange (3 blocks per
+  rank, up to 12 partners) and max |u| pass cost 62 % for heat at
+  16 per node (K = 1: 18 %). On 24² it is 1.12–1.40×.
+* **Bound growth over refinements** is much smaller, because regridding
+  every 8 steps means fewer refinement events:
+
+  | | K = 1 | now |
+  |---|---|---|
+  | x6 at 1200 steps, heat | 2.5e2 M0 | 36 M0 |
+  | x6 at 1200 steps, advdiff | 1.3e4 M0 | 7.8e2 M0 |
+  | phase 10 control, heat | 1.4e13 M0 | 1.2e10 M0 |
+
+* Carbon savings: FP32 −45/−55 % (was −44/−46 %); FP64-clean −49 % (was
+  −33 %).
+* E-cores: the full system at 16 vs 8 per node is 1.00–1.11× on the
+  normal network (was 0.96–1.00×) and 0.78–0.93× on the slow one.
+
+**Text revised:**
+* the sync interval (System) and the step diagram;
+* the bound's communication;
+* E-cores ("add little");
+* 48² placement seeds (advdiff and NS every seed, heat two of three);
+* Charm++ (P-core ratio as a range; the per-step collectives as the
+  diagnosis behind the 8-step synchronisation);
+* the bound's overhead and why the elastic heat result falls on 12²;
+* future work (a bound whose neighbour data rides on the halos).
+
+Builds at 9 pages, no warnings.
+
+**Charm++ re-run** (`charm_fast_results_20261105_171011`, 16:54–17:10):
+* The CSV holds the old 96 rows and the new 96, because the binary did not
+  change and so the folder was kept. Kept: rows 97–192, with their logs.
+  `summary.txt` is rewritten from those rows.
+* All 36 slhlb logs report K = 8; no run failed. Charm++ FP64 repeats
+  within 3 % (`ChmRepeatMax`).
+* **Ours vs Charm++ FP64:**
+
+  | | 8 per node | 16 per node |
+  |---|---|---|
+  | FP64 | 1.08–1.23× (was 0.99×) | 0.86–0.94× (was 0.67–0.79×) |
+  | FP64 with speed placement | | 0.90–1.11× |
+  | full system | 1.58–3.49× | 1.29–2.20× |
+
+  These match the D-084 runs without per-step collectives (1.25 / 0.96 /
+  1.12 on 24²; 0.87 on 48²).
+* **Paper:**
+  * new macros `ChmSpeedSixMin/Max`;
+  * the Charm++ sentence now compares with Charm++ directly at 16 per
+    node, instead of our own 8-per-node throughput (0.74×, only because
+    ours at 8 per node is now faster than Charm++);
+  * fixed an older error: the comparison's full system runs without the
+    bound, but the text said "with its bound".
+* Builds at 9 pages, no warnings. All campaigns are in; nothing pending.
+
+### D-086 · 2026-11-05 · Bound by neighbour exchange instead of a table reduction
+**Problem:** in the valid K = 8 phase 9 run
+(`phase9_fast_results_20261105_010203`; 410 runs, all logs K = 8, no
+failures, AMR 100 % matched, bound 158/158 held), runs with the bound barely
+gained:
+* carbon-elastic with the bound: 0.96–1.02× FP64 at 4 and 8 per node
+  (K = 1: 1.23–1.29×);
+* the K = 1 logs show where the time goes: the per-step max |u| pass is
+  cheap (0.02–0.14 s), but the bound's per-step `MPI_Allreduce` of the
+  whole table (8 doubles × every block) costs 0.27 s of 0.46 s on 12²
+  blocks and about 1.1 s of 2.3 s on 24².
+* An own block's bound needs only neighbour data: bounds within
+  substeps + 1 blocks, table entries within substeps + 2 (the 5 × 5 window
+  of block maxima). Plus a few global scalars.
+
+**Decision:**
+* Each step, every rank sends the table entry and the bound of its own
+  blocks to every rank that owns a block within R = substeps + 2
+  (Chebyshev). Messages are point-to-point on a duplicated communicator.
+  The relation is symmetric, so both sides derive the same ascending id
+  lists and the messages carry no ids.
+* The update loops are unchanged. Only own blocks and the ring are
+  current, and an own block's result depends only on them, so its
+  arithmetic is exactly the replicated one.
+* Global quantities come from own blocks and **one MAX reduction of 7
+  doubles**: max |u| (M0 and Mmax), not-monotone flag, the tolerance's
+  d32, max bound before and after refinement (amplification and the bound
+  itself), refinement flag, coarse flag.
+* **Fixed along the way:** the coarse flag in `BOUND_VALID` was rank 0's
+  only.
+* When owners change (migration, sync steps only), the bounds of the moved
+  blocks are shared once by a reduction, and the lists are rebuilt.
+* SL-HLB's block-table reduction no longer carries the bound table.
+  proposed + bound now updates the bound in the AMR section like every
+  other run, so its order differs; not used in the paper.
+* New metric `METRIC_BOUND_EXCHANGE` (rank 0's neighbours and messages).
+  The campaign guards require it.
+
+**WSL test:** 56 of 56 comparisons against the D-085 binary are
+bit-identical in BOUND_ABS / REL / M0 / MMAX / VALID / HOLDS / TRIPPED_STEP,
+TOL_* (bound, met, d32, FP32-on step, switches, amplification), final
+errors, AMR hash, FP32 steps and heat total.
+* Configurations: heat FP32 with the bound; heat elastic with q16 and the
+  bound; advdiff FP32 and FP32 + q16 with the bound; heat and advdiff
+  tolerance; `--bound-limit`.
+* Geometries: 12 ranks on 8², 7 on 12², 3 on 8², 12 on 24²; each at K = 8
+  and K = 1.
+* Ranks exchange with 2–11 neighbours.
+* With migrations (diffusion, proposed migonly + bound) the bound is valid
+  and holds.
+
+**Consequence:** the K = 8 phase 9 data (D-085) is superseded; every
+campaign is re-run on the D-086 binary (`fresh_results_dir` moves the old
+folders aside).
+
+**Cluster check** (`phase9_fast_results_20261105_015151`; 410 runs, all K = 8
+with the exchange, no failures, AMR 100 %, bound 158/158 held, tolerance
+unchanged):
+* The exchange helped only a little.
+  * Carbon-elastic with the bound on 24²: 1.10× FP64 at 4 and 8 per node
+    (D-085: 0.99–1.02×; K = 1: 1.23–1.24×).
+  * Tolerance runs gained 0.02–0.14.
+* The `amr` timer is still 0.9–1.2 s in carbon-elastic runs (fp32:
+  0.02 s), while `gather` fell from 0.17 to 0.01 s.
+* So the cost was never the table's size. It is the global
+  synchronisation: every rank waits for the slowest one at the per-step
+  reduction, and the 7-value reduction does the same.
+
+**Second change (same decision):**
+* The per-step 7-value reduction now runs only when the global values steer
+  a decision: tolerance controller, `--bound-limit`, and step 0 for M0.
+* A plain `--bound` run keeps local maxima (Mmax, not-monotone,
+  coarse, own max bound). `bound_finalize()` reduces them once after the
+  loop, on all ranks and untimed. The final values are the same.
+* WSL: again 56 of 56 bit-identical against D-085; migration runs valid
+  and holding.
+* The cluster data `..._015151` is therefore superseded as well.
+
+### D-085 · 2026-11-04 · Decisions every 8 steps (`--sync-every`, default 8)
+**Problem:** the two per-step global collectives (D-084) cost 0.8–2.5 ms
+per step on every run, while carrying nothing on most steps. The author
+decided to change the system and re-run all campaigns.
+
+**Decision:** `--sync-every K`, default 8 (also `SLHLB_SYNC_EVERY`, which
+overrides it). Sync steps are every K-th step, and every step during
+warm-up.
+* **Only on sync steps:**
+  * the load allgather;
+  * the block-table reduction of SL-HLB's plan valuation;
+  * `domain_sync_tables`;
+  * every decision: migration plans (greedy, diffusion, Zoltan, proposed),
+    approximation picks, the restore of blocks on ranks that are no longer
+    hot, `tune_alpha`, and the hysteresis streak, which now counts sync
+    cycles;
+  * the AMR regrid. The indicator is skipped in between, except on bound
+    runs, which still need max |u| every step;
+  * size changes of coarse blocks: budget restores and error-limit
+    reverts.
+* **Still every step:**
+  * the bound's own allreduce, so the guarantee is unchanged;
+  * FP32-block reverts (they do not change a block's size), the bound
+    guard and the tolerance controller;
+  * carbon-elastic fidelity, which still syncs the tables every step when
+    a level is `coarse`. This affects only el-c and coarse, where the
+    collective stays.
+* **Why 8:** the perturbation events come every 8 steps
+  (`INJECT_INTERVAL`), so each event is regridded on the step it happens.
+  Refinement and coarsening between events lag by at most 7 steps. FP64
+  references use the same K, so AMR histories still match.
+* **Not supported:** hybrid-ai, and `--approx-kind auto` without carbon
+  fidelity (knob epochs). They fall back to K = 1 and warn only if K was
+  set explicitly.
+* **Campaign guards:** phase7, phase9, phase10, amrex and charm stop with
+  "predates D-085" if the binary lacks `--sync-every`.
+
+**WSL test** (12 ranks, 8², 40 steps):
+* **K = 1 is bit-identical to the D-084 binary** in all 8 configurations:
+  heat FP64; heat elastic with q16 and the bound; advdiff FP32 with the
+  bound; tolerance; Navier full; coarse; diffusion; migonly. Only
+  timing-dependent values differ (halo bytes and efficiency ratio under
+  speed placement or migration).
+* **K = 8:** heat, advdiff and Navier runs match their own K = 8
+  reference's AMR hash, and the bound holds (valid) for heat and advdiff.
+* **Every mode runs:** diffusion, migonly, proposed, tolerance (met),
+  coarse, el-c, Zoltan and the uniform grid. Hybrid-ai falls back to 1.
+* Heat conservation error with AMR is the same order at K = 1 and K = 8
+  (2.9e-5, from interpolation at refinement).
+
+**Consequence:** every number in the paper comes from K = 1. All campaigns
+are re-run with the D-085 binary; the old data moves to
+`paper/data/pre_d085/`.
+
+**First re-run invalid (2026-11-05):** `phase9_fast_results_20261105_001507`
+must be discarded.
+* The campaigns create an FP64 reference only if its `.bin` is missing, and
+  the K = 1 references were still on the cluster. The K = 8 runs were
+  therefore compared against them: AMR mismatches, and invalid error and
+  bound columns.
+* Every campaign also appends to an existing `runs.csv` (957 rows: old and
+  new mixed).
+* The wall times are K = 8, but the run cannot be used.
+* **Fix:** `fresh_results_dir` in `cluster_env.sh`, used by phase7, phase9,
+  phase10, amrex and charm.
+  * Each results folder stores the md5 of `scripts/slhlb_sim` in
+    `.binary_md5`.
+  * A folder written by another binary, or one without the file, is moved
+    to `<folder>_pre_<timestamp>` (unique name, nothing deleted).
+  * Parts of one campaign run on the same binary share the folder.
+  * Tested in WSL: first run moves the old folder, the same binary keeps
+    it, a changed binary moves it again.
+
 ### D-084 · 2026-11-04 · Where our 16-per-node loss goes: per-step global collectives
 **Problem:** Charm++ keeps 0.91–0.99× of its 8-per-node throughput at 16
 per node, and our FP64 only 0.67–0.79× (D-082). Is that the hardware or our

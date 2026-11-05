@@ -176,7 +176,10 @@ block-structured AMR grid ($12\times12$ blocks of $128^2$ cells, up to two
 refinement levels) distributed over MPI ranks along a Hilbert curve. Halo
 exchanges are aggregated per neighbour rank and overlapped with interior
 computation. Every eighth step a perturbation is injected at a fixed
-sequence of blocks, so the load moves. The solvers are validated against an
+sequence of blocks, so the load moves. Decisions (migration, approximation),
+the AMR regrid and the global synchronisation of the block tables happen on
+those steps only; between them, ranks exchange only halos (and, with the
+bound, its neighbour data). The solvers are validated against an
 exact Gaussian solution (relative $L_2$ error $\ValHeat$), against Ghia
 et al.~\cite{ghia1982} ($u$, $v$ RMS errors \ValGhiaU, \ValGhiaV), and
 against the exact advected, diffused Gaussian (relative $L_2$ error
@@ -208,7 +211,7 @@ all numbers in this paper are generated.
 \node[box, below=of ci] (blk) {blocks: FP32 or FP64\\ working copies};
 \node[box, right=of blk] (ker) {vectorised kernels,\\ interior overlapped};
 \node[box, below=of blk] (halo) {halo exchange: FP64 in\\ a node, FP32 / q16 between};
-\node[box, right=of halo] (bnd) {per-block bound update\\ (one collective)};
+\node[box, right=of halo] (bnd) {per-block bound update\\ (neighbour exchange)};
 \node[wide, below=of halo.south west, anchor=north west, fill=gray!10] (meas) {measured every step: time, RAPL energy, carbon, shadow error};
 \draw[arr] (cal.south -| ci.north) -- (ci.north);
 \draw[arr] (ci) -- (knob);
@@ -286,8 +289,11 @@ once, FP64 blocks add $2\gamma_b u_{64}M_b$, flushing denormals less than the
 smallest normal number per operation, and a compressed halo $w_g$ times the
 error the receiver decodes for that face (Section~\ref{sec:halo}).
 \end{proof}
-The bound costs one collective per step (merged with the block table when
-the migration engine runs) and reads $M_b$ from the AMR indicator sweep. It holds against the
+Each rank updates the bounds of its own blocks. Every step it exchanges
+their bounds and terms with the ranks owning blocks within two plus the
+number of substeps blocks, all that the recursion reads, and the global
+maxima are reduced once at the end, or every step when a tolerance or limit
+acts on them; $M_b$ comes from a pass over each block's field. It holds against the
 FP64 run with the same AMR history; every run reports a hash of its AMR
 events, which we compare with the reference. Navier--Stokes is nonlinear
 and not max-norm non-expansive; there we measure how the error grows and
@@ -387,15 +393,13 @@ only and \MigSixteenMin--\MigSixteenMax$\times$ with E-cores
 
 Speed placement matters where the cores differ: for Navier--Stokes at 16
 ranks per node it raises the FP32 speed-up from \PlaceNSFP$\times$ to
-\PlaceNSSpeed$\times$ (+\PlaceNSGain\,\%). On this fixed domain, however,
-the E-cores do not make the problem faster: the full system at 16 ranks per
-node runs \ScaleFastMin--\ScaleFastMax$\times$ the speed of 8 per node on
-the normal network and \ScaleSlowMin--\ScaleSlowMax$\times$ on the slow
-one. Too little work per rank is not the cause: with \HugeBlocksRank{}
-blocks per rank on a 16 times larger domain, 16 per node is still slower
-(Section~\ref{sec:scale}). Charm++ and AMReX gain nothing from the
-E-cores either, since the memory bandwidth is used up, but lose less
-(Section~\ref{sec:charm}).
+\PlaceNSSpeed$\times$ (+\PlaceNSGain\,\%). The E-cores themselves add
+little: on this fixed domain the full system at 16 ranks per node runs
+\ScaleFastMin--\ScaleFastMax$\times$ the speed of 8 per node on the normal
+network and \ScaleSlowMin--\ScaleSlowMax$\times$ on the slow one, and with
+\HugeBlocksRank{} blocks per rank on a 16 times larger domain at most as fast
+(Section~\ref{sec:scale}). Charm++ gains nothing from them either
+(Section~\ref{sec:charm}): the memory bandwidth is used up.
 
 Advection--diffusion, the second workload with a guarantee, behaves like
 heat: FP32 blocks are \AdvFPSpMin$\times$ faster, the full system
@@ -534,8 +538,9 @@ blocks. More work per rank does not make the E-cores pay: FP64 at 16 per
 node reaches \HugeFlatMin--\HugeFlatMax$\times$ the throughput of 8 per
 node, the full system \HugeEcoreMin--\HugeEcoreMax$\times$. At 16 per node,
 speed placement and q16 halos make the full system
-\HugePlaceMin--\HugePlaceMax$\times$ faster than FP32 alone (Navier--Stokes
-in every seed, the others in two of three); on P-cores only the placer
+\HugePlaceMin--\HugePlaceMax$\times$ faster than FP32 alone
+(advection--diffusion and Navier--Stokes in every seed, heat in two of
+three); on P-cores only the placer
 falls back to an even split. Runs four times
 longer (\LongSteps{} steps, up to \WallMax\,s) keep the speed-ups of the
 short runs at 16 per node: FP32 \LongFPMin--\LongFPMax$\times$
@@ -590,8 +595,8 @@ the runtime moves according to their measured loads. We ran the same heat
 problem with each block as a chare (Table~\ref{tab:charm}), balanced by
 GreedyLB and RefineLB, with all PEs assumed equal (the default) or
 rate-aware, where each PE's measured speed scales the object loads. Without
-balancing, Charm++ and our FP64 code are equally fast on P-cores
-(\ChmOursPMin$\times$). Every balancer slowed the run down. GreedyLB, which
+balancing, our FP64 code runs at \ChmOursPMin--\ChmOursPMax$\times$ Charm++
+on P-cores. Every balancer slowed the run down. GreedyLB, which
 reassigns all blocks by load alone, ran at
 \ChmGreedyMin--\ChmGreedyMax$\times$, rate-aware or not: it scattered
 neighbouring blocks over the nodes, left up to \ChmGreedyEmptyMax{} PEs
@@ -603,22 +608,21 @@ partition the measured communication graph and so keep neighbours together,
 did better than GreedyLB but still ran at \ChmCommMin--\ChmCommMax$\times$,
 leaving between \ChmCommPEMin{} and \ChmCommPEMax{} blocks on a PE. With E-cores holding half the blocks
 under the default map, Charm++ runs at \ChmFlatMin--\ChmFlatMax$\times$ its
-8-per-node throughput: they add no memory bandwidth. Our code loses more
-there (\ChmOwnFlatMin--\ChmOwnFlatMax$\times$), and speed placement recovers
-only \ChmSpeedMin--\ChmSpeedMax$\times$ of it. Most of that loss is two
-global collectives per step, a load gather and a block-table reduction,
-which the balancer and the bound need but a static run does not; they cost
-\SyncMsMin--\SyncMsMax\,ms per step and grow with the ranks. In \SyncRuns{}
-further runs that skip them, with unchanged results, our FP64 reaches
-\SyncNsSmall$\times$ Charm++ at 16 per node on $24^2$ blocks
-(\SyncNsSpeedSmall$\times$ with speed placement) and \SyncNsBig$\times$ on
-$48^2$, where a slower E-core kernel remains, and the full system becomes
-\SyncFullGainMin--\SyncFullGainMax$\times$ faster. All other results include
-these collectives. Compiled for FP32, Charm++ gains
+8-per-node throughput: they add no memory bandwidth. Our code first lost
+much more there, because it synchronised globally every step: a load gather
+and a block-table reduction cost \SyncMsMin--\SyncMsMax\,ms per step and
+grew with the ranks. In \SyncRuns{} runs that skip them, with unchanged
+results, our FP64 reached \SyncNsSmall$\times$ Charm++ at 16 per node on
+$24^2$ blocks (\SyncNsSpeedSmall$\times$ with speed placement) and
+\SyncNsBig$\times$ on $48^2$, where a slower E-core kernel remains. Every
+result in this paper therefore synchronises every eighth step; at 16 per
+node our FP64 then runs at \ChmOursSixMin--\ChmOursSixMax$\times$ Charm++
+(\ChmSpeedSixMin--\ChmSpeedSixMax$\times$ with speed placement).
+Compiled for FP32, Charm++ gains
 \ChmFPBigMin--\ChmFPBigMax$\times$ on $48^2$ blocks (\ChmFPCache$\times$ on
 $24^2$ at 8 per node, where the working set fits in L3, as with AMReX); our
-full system, with its bound, reaches \ChmFullBigMin--\ChmFullBigMax$\times$
-there.
+full system (FP32 blocks, speed placement, q16 halos) reaches
+\ChmFullBigMin--\ChmFullBigMax$\times$ there.
 
 \subsection{Carbon versus accuracy}
 \begin{figure*}[t]
@@ -652,8 +656,14 @@ and becomes a lower-resolution run (errors of $10^{-2}$ to $10^{-1}$).
 \input{generated/fid_tab_e4.tex}
 \end{table}
 Table~\ref{tab:e4} lists the costs of the mechanisms. Tracking the bound
-costs \BoundOverhead\,\% for heat, whose kernel is cheap, so the bookkeeping
-weighs more than it would for heavier kernels. The start-up calibration
+costs \BoundOverhead\,\% for heat on the $12\times12$ domain at 16 ranks per
+node: every step it reads each block's maximum and exchanges with up to a
+dozen ranks (three blocks per rank, a ring of four blocks), while a run
+without the bound synchronises only every eighth step, and the heat kernel
+is cheap. So the carbon-elastic system, which tracks the bound, is no faster
+than FP64 for heat on this domain (Table~\ref{tab:e1}); on the
+$24\times24$ domain it is \BigElMin--\BigElMax$\times$ faster
+(Table~\ref{tab:scale}). The start-up calibration
 takes \CalibMs\,ms. On whole runs, flushing denormals makes no significant
 difference at this size; its effect is on single ranks
 (Section~\ref{sec:negative}). The block-level cost model of the migration
@@ -744,7 +754,7 @@ checkpoint, and a carbon-aware policy that buys accuracy with clean energy.
 The negative results point to where the next gains are: cost models that
 know a node's memory bandwidth, a bound across refinements that grows as
 slowly as the measured errors do, halo compression inside the tolerance
-controller, and decisions that need no global collective every step.
+controller, and a bound whose neighbour data rides on the halo messages.
 
 \section*{Acknowledgment}
 % TODO(authors): acknowledgements.

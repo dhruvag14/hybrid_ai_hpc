@@ -6,9 +6,9 @@ Isomalloc> Synchronized global address space.
 CharmLB> Load balancer assumes all CPUs are same.
 Charm++> Running on 3 hosts (1 sockets x 16 cores x 1 PUs = 24-way SMP)
 Charm++> cpu topology info is gathered in 0.002 seconds.
-METRIC_WALL_TIME: 6.698472
+METRIC_WALL_TIME: 6.517759
 METRIC_CELL_UPDATES: 22649241600
-METRIC_THROUGHPUT: 3.381255e+09 cells/sec
+METRIC_THROUGHPUT: 3.475004e+09 cells/sec
 METRIC_PRECISION: fp64
 METRIC_RANKS: 48
 METRIC_BOXES: 2304

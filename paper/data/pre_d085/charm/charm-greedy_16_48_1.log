@@ -1,0 +1,22 @@
+Charm++> Running on MPI library: Open MPI v4.1.2, package: Debian OpenMPI, ident: 4.1.2, repo rev: v4.1.2, Nov 24, 2021 (MPI standard: 3.1)
+Charm++> Level of thread support used: MPI_THREAD_SINGLE (desired: MPI_THREAD_SINGLE)
+Charm++> Running in non-SMP mode: 48 processes (PEs)
+Converse/Charm++ Commit ID: v8.1.0-0-g69c48ad
+Isomalloc> Synchronized global address space.
+Charm++> Running on 3 hosts (1 sockets x 16 cores x 1 PUs = 24-way SMP)
+Charm++> cpu topology info is gathered in 0.002 seconds.
+[0] TreeLB in LEGACY MODE support
+[0] TreeLB: Using PE_Root tree with: Greedy 
+METRIC_WALL_TIME: 48.411642
+METRIC_CELL_UPDATES: 22649241600
+METRIC_THROUGHPUT: 4.678470e+08 cells/sec
+METRIC_PRECISION: fp64
+METRIC_RANKS: 48
+METRIC_BOXES: 2304
+METRIC_FIELD_MAX: 1098.966071
+METRIC_FIELD_SUM: 1.227335001e+10
+METRIC_LB_PERIOD: 100
+METRIC_PLACEMENT_COUNTS: 65,59,69,72,74,73,73,69,28,32,28,30,29,0,12,33,67,66,61,70,64,64,66,68,22,29,30,29,26,0,30,24,76,76,78,76,80,79,76,76,31,32,32,35,32,0,29,34
+METRIC_PLACEMENT_MINMAX: 0 80
+METRIC_ECORE_BLOCKS: 607 of 2304 on 21 E-core PEs
+[Partition 0][Node 0] End of program

@@ -87,3 +87,20 @@ cluster_ssh() {
     local host="$1"; shift
     ssh -o BatchMode=yes -o ConnectTimeout=5 "$CLUSTER_USER@$host" "$@"
 }
+
+# D-085: results folders are tied to the binary that wrote them. If
+# scripts/slhlb_sim changed since a folder was written (different checksum,
+# or a folder from before this check), the folder is moved aside to
+# <folder>_pre_<timestamp> (nothing is deleted), so a re-run never reuses
+# old FP64 references or appends to an old runs.csv. Parts of one campaign
+# run on the same binary share the folder.
+fresh_results_dir() {   # fresh_results_dir <folder>
+    local d="$1" sum
+    sum=$(md5sum "$SLHLB_DIR/scripts/slhlb_sim" 2>/dev/null | cut -d' ' -f1)
+    if [ -d "$d" ] && [ "$(cat "$d/.binary_md5" 2>/dev/null)" != "$sum" ]; then
+        local old="${d}_pre_$(date +%Y%m%d_%H%M%S)" k=1
+        while [ -e "$old" ]; do old="${d}_pre_$(date +%Y%m%d_%H%M%S)_$k"; k=$((k + 1)); done
+        mv "$d" "$old" && echo "[*] $d was written by another binary: moved to $old"
+    fi
+    mkdir -p "$d" && echo "$sum" > "$d/.binary_md5"
+}

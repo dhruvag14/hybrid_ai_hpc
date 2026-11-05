@@ -55,7 +55,7 @@ case $SET in
 esac
 OUT="$SCRIPT_DIR/results/$NAME"
 BIN="$SCRIPT_DIR/charm_bench/bin"
-mkdir -p "$OUT"
+fresh_results_dir "$OUT"   # D-085: new binary -> fresh folder
 for f in "$BIN/charm_heat_fp64" "$BIN/charm_heat_fp32" scripts/slhlb_sim; do
     [ -x "$f" ] || { echo "[!] $f missing: run ./charm_setup.sh (and deploy) first"; exit 1; }
 done
@@ -64,6 +64,9 @@ if [ "$SET" = comm ] && ! grep -aq RecBipartLB "$BIN/charm_heat_fp64"; then
 fi
 if [ "$SET" = sync ] && ! grep -aq SLHLB_SYNC_EVERY scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-084: deploy and rebuild (make -B) first"; exit 1
+fi
+if ! grep -aq -- "--sync-every" scripts/slhlb_sim || ! grep -aq METRIC_BOUND_EXCHANGE scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-086 (decisions every step or bound table reduced): deploy and rebuild (make -B) first"; exit 1
 fi
 if ! grep -aq series-every scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-080: deploy and rebuild first"; exit 1
@@ -92,14 +95,16 @@ run() {   # run <variant> <ppr> <mside> <trial>
             mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" "$BIN/$ex" \
                 $NCELL $BC $((2 * STEPS)) 10 $lbp 0.2 "${lb[@]}" < /dev/null > "$log" 2>&1 ;;
         slhlb-*)
-            local K="" SE=1
-            case $V in *-ns) SE=1000 ;; esac
+            # D-087: the binary's default K (8) unless set: -ns = no per-step
+            # collectives (1000); the sync set's comparison runs = K 1 (D-084)
+            local K="" SE=""
+            case $V in *-ns) SE=1000 ;; *) [ "$SET" = sync ] && SE=1 ;; esac
             case ${V%-ns} in
                 slhlb-fp64)  K="--balancer baseline" ;;
                 slhlb-speed) K="--balancer baseline --placement speed" ;;
                 slhlb-full)  K="--balancer baseline --carbon-fidelity fp32,fp32,fp32 --placement speed --halo-compress q16" ;;
             esac
-            env SLHLB_FTZ=1 SLHLB_SYNC_EVERY=$SE mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" -x SLHLB_FTZ -x SLHLB_SYNC_EVERY ./scripts/slhlb_sim \
+            env SLHLB_FTZ=1 ${SE:+SLHLB_SYNC_EVERY=$SE} mpirun "${MPI_ARGS[@]}" --map-by ppr:$PPR:node -n "$N" -x SLHLB_FTZ ${SE:+-x SLHLB_SYNC_EVERY} ./scripts/slhlb_sim \
                 $K --blocks-per-side $MS --block-cells $BC --max-level 0 --workload heat --steps "$STEPS" --seed "$SEED" \
                 < /dev/null > "$log" 2>&1 ;;
     esac

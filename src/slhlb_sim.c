@@ -905,11 +905,15 @@ static int g_learner = LEARNER_SELECT;     /* D-058: strategy selection by defau
    decision (except hybrid-ai, whose model runs on rank 0), and the "approx
    applied" flag rides on the table sync. 0 = pre-D-050 separate calls. */
 static int g_fused = 1;
-/* D-084 diagnosis: SLHLB_SYNC_EVERY=K runs the per-step global collectives
-   (load allgather, block-table allreduce) only every K steps. Allowed only
-   where they carry nothing: --balancer baseline, --max-level 0, no bound,
-   no carbon-elastic fidelity. 1 (default) = every step, as before. */
-static int g_sync_every = 1;
+/* --sync-every K (D-085; D-084 diagnosis: SLHLB_SYNC_EVERY=K): the global
+   collectives that carry decisions (load allgather, block-table allreduce)
+   run only on sync steps, every K steps, and everything that changes a
+   block's owner or size waits for a sync step: AMR regrid, migration,
+   coarsening and its reverts. The bound's own allreduce stays every step,
+   so the guarantee is unchanged. Default 8 = the perturbation interval, so
+   each event is regridded on the step it happens; 1 = every step (before
+   D-085, bit-identical to the D-084 binary). */
+static int g_sync_every = 8, g_sync_given = 0;
 #define EXT 21                        /* doubles per rank in the fused allgather */
 static double *g_scratch[MAX_LOCAL_BLOCKS];
 static size_t g_scratch_len[MAX_LOCAL_BLOCKS];
@@ -1033,12 +1037,11 @@ static double g_tol_amp_log = 0.0;
 static int g_steps_left_now = 0, g_tol_first_on = -1, g_tol_switches = 0, g_tol_off = 0;
 static double *g_eb = NULL, *g_eb_tab = NULL;
 static double g_bound_M0 = 0.0, g_bound_Mmax = 0.0;
+static double g_bound_now = 0.0;        /* largest bound over all blocks (D-086) */
 static int g_bound_coarse = 0, g_bound_rmax_bad = 0;
 static unsigned long long g_amr_hash = 0;
 static double bound_rel_now(void) {
-    double b = 0.0;
-    for (int id = 0; id < g_bt_dom->nb; id++) if (g_eb[id] > b) b = g_eb[id];
-    return g_bound_M0 > 0.0 ? b / g_bound_M0 : 0.0;
+    return g_bound_M0 > 0.0 ? g_bound_now / g_bound_M0 : 0.0;
 }
 
 /* Bound table, BT_W doubles per block (D-065, generalised in D-073):
@@ -1078,13 +1081,24 @@ static void bound_scheme(const Domain *d, int n, double dt, double *gam, double 
     *bad = (d->workload != WORKLOAD_HEAT || r > 0.25 + 1e-12) ? 1.0 : 0.0;
 }
 
-static void bound_update(const Domain *d, double dt, int substeps, int workload_heat) {
+/* The update runs over every block id as before, but only this rank's own
+   blocks and a ring of BX_R(substeps) blocks around them hold current data
+   (D-086). An own block's new bound depends on the bounds within substeps + 1
+   blocks and on table entries within substeps + 2 (the 5 x 5 window of block
+   maxima), so its arithmetic and result are exactly those of the replicated
+   update; the values computed elsewhere are never used. Quantities over all
+   blocks come from own blocks and one MAX reduction. */
+static void bound_update(const Domain *d, double dt, int substeps, int workload_heat, int step) {
     const double u32 = 5.9604644775390625e-8, u64 = 1.1102230246251565e-16;
     int nb = d->nb, M = d->M;
-    double Mg = g_eb_tab[0];
-    if (Mg > g_bound_Mmax) g_bound_Mmax = Mg;
     double *nw = malloc((size_t)nb * sizeof(double));
-    for (int id = 0; id < nb; id++) if (g_eb_tab[1 + BT_W * (size_t)id + 6] > 0.5) g_bound_rmax_bad = 1;
+    double mg = 0.0, bad = 0.0;
+    for (int id = 0; id < nb; id++) {
+        if (d->owner[id] != d->rank) continue;
+        const double *e = g_eb_tab + 1 + BT_W * (size_t)id;
+        if (e[6] > 0.5) bad = 1.0;
+        if (e[4] > mg) mg = e[4];
+    }
     g_tol_d32 = 0.0;
     for (int s = 0; s < substeps; s++) {
         for (int id = 0; id < nb; id++) {
@@ -1118,19 +1132,18 @@ static void bound_update(const Domain *d, double dt, int substeps, int workload_
             if (s == 0 && g_tol > 0.0) {                    /* growth per step if this block ran FP32 */
                 double d32 = gam * u32 * Mb + (g_ftz ? gam * 17.0 * 1.1754943508222875e-38 : 0.0)
                            + (g_halo_compress != HALO_RAW ? wg * e[7] : 0.0);
-                d32 = substeps * d32 + u32 * Mb;
-                if (d32 > g_tol_d32) g_tol_d32 = d32;
+                double dg = substeps * d32 + u32 * Mb;
+                if (d->owner[id] == d->rank && dg > g_tol_d32) g_tol_d32 = dg;
             }
             nw[id] = g_eb[id] + spread * (m - g_eb[id]) + delta;
         }
         memcpy(g_eb, nw, (size_t)nb * sizeof(double));
     }
-    g_bound_refined_now = 0;
-    double pre = 0.0, post = 0.0;
-    for (int id = 0; id < nb; id++) if (g_eb[id] > pre) pre = g_eb[id];
+    double pre = 0.0, post = 0.0, refd = 0.0;
+    for (int id = 0; id < nb; id++) if (d->owner[id] == d->rank && g_eb[id] > pre) pre = g_eb[id];
     for (int id = 0; id < nb; id++) {                     /* refinement after the solve */
         if (g_eb_tab[1 + BT_W * (size_t)id + 2] < 0.5) { nw[id] = g_eb[id]; continue; }
-        g_bound_refined_now = 1;
+        if (d->owner[id] == d->rank) refd = 1.0;
         int bx = id % M, by = id / M;
         double m = g_eb[id];
         if (bx > 0 && g_eb[id - 1] > m) m = g_eb[id - 1];
@@ -1140,24 +1153,154 @@ static void bound_update(const Domain *d, double dt, int substeps, int workload_
         nw[id] = 1.5 * g_eb[id] + 0.5 * m;
     }
     memcpy(g_eb, nw, (size_t)nb * sizeof(double));
-    for (int id = 0; id < nb; id++) if (g_eb[id] > post) post = g_eb[id];
+    for (int id = 0; id < nb; id++) if (d->owner[id] == d->rank && g_eb[id] > post) post = g_eb[id];
+    /* The global quantities steer decisions only for the tolerance controller
+       and --bound-limit (identical on every rank, so every rank takes the
+       same branch); a plain --bound run needs them for M0 (step 0) and the
+       final report, so it keeps local maxima and reduces them once at the
+       end (bound_finalize): the same values, no per-step global sync (D-086). */
+    if (!(g_tol > 0.0 || g_bound_limit > 0.0 || step == 0)) {
+        if (mg > g_bound_Mmax) g_bound_Mmax = mg;
+        if (bad > 0.5) g_bound_rmax_bad = 1;
+        g_bound_refined_now = refd > 0.5;
+        g_bound_now = post;                               /* own blocks; global in bound_finalize */
+        free(nw);
+        (void)dt; (void)workload_heat;
+        return;
+    }
+    /* one small reduction for the global quantities (was: the whole table) */
+    double gl[7] = {mg, bad, g_tol_d32, pre, post, refd, (double)g_bound_coarse};
+    MPI_Allreduce(MPI_IN_PLACE, gl, 7, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    g_eb_tab[0] = gl[0];
+    if (step == 0) g_bound_M0 = gl[0];
+    if (gl[0] > g_bound_Mmax) g_bound_Mmax = gl[0];
+    if (gl[1] > 0.5) g_bound_rmax_bad = 1;
+    g_tol_d32 = gl[2];
+    pre = gl[3]; post = gl[4];
+    g_bound_refined_now = gl[5] > 0.5;
+    if (gl[6] > 0.5) g_bound_coarse = 1;
+    g_bound_now = post;
     if (pre > 0.0 && post > pre) g_tol_amp_log += log(post / pre);
     free(nw);
     (void)dt; (void)workload_heat;
 }
 
-/* Reduce the bound table (unless already reduced into `reduced`) and update
-   the per-block bounds; M0 / Mmax from the per-block maxima. */
-static void bound_reduce_update(const Domain *d, double dt, int substeps, int heat, int step,
-                                const double *reduced, int have) {
-    size_t tl = 1 + BT_W * (size_t)d->nb;
-    if (have) memcpy(g_eb_tab, reduced, tl * sizeof(double));
-    else MPI_Allreduce(MPI_IN_PLACE, g_eb_tab, (int)tl, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    double mg = 0.0;
-    for (int id = 0; id < d->nb; id++) if (g_eb_tab[1 + BT_W * (size_t)id + 4] > mg) mg = g_eb_tab[1 + BT_W * (size_t)id + 4];
-    g_eb_tab[0] = mg;
-    if (step == 0) g_bound_M0 = mg;
-    bound_update(d, dt, substeps, heat);
+/* Final global bound quantities (every rank, after the loop; D-086). In the
+   per-step mode the values are global already and MAX leaves them unchanged. */
+static void bound_finalize(void) {
+    double gl[4] = {g_bound_Mmax, (double)g_bound_rmax_bad, (double)g_bound_coarse, g_bound_now};
+    MPI_Allreduce(MPI_IN_PLACE, gl, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    g_bound_Mmax = gl[0]; g_bound_rmax_bad = gl[1] > 0.5; g_bound_coarse = gl[2] > 0.5; g_bound_now = gl[3];
+}
+
+/* --- neighbour-only bound exchange (D-086) ---------------------------------
+   Every step each rank sends, to every rank that owns a block within BX_R
+   blocks (Chebyshev) of one of its own, the table entry and the bound of
+   those own blocks; the relation is symmetric, so both sides derive the same
+   ascending id lists from the owner table and the messages carry no ids.
+   Lists are rebuilt when the owner table changes (migration, sync steps
+   only); the bounds of blocks that changed owner are then shared once with a
+   reduction, so a new owner has its block's bound. */
+#define BX_R(s) ((s) + 2)
+#define BX_W (BT_W + 1)
+static MPI_Comm g_bx_comm = MPI_COMM_NULL;
+static int *g_bx_owner = NULL, g_bx_np = 0, *g_bx_peer = NULL, *g_bx_cnt = NULL, **g_bx_ids = NULL, **g_bx_rids = NULL, *g_bx_rcnt = NULL;
+static double **g_bx_sbuf = NULL, **g_bx_rbuf = NULL;
+static long g_bx_msgs = 0;
+
+static void bx_free(void) {
+    for (int k = 0; k < g_bx_np; k++) { free(g_bx_ids[k]); free(g_bx_rids[k]); free(g_bx_sbuf[k]); free(g_bx_rbuf[k]); }
+    free(g_bx_peer); free(g_bx_cnt); free(g_bx_rcnt); free(g_bx_ids); free(g_bx_rids); free(g_bx_sbuf); free(g_bx_rbuf);
+    g_bx_peer = g_bx_cnt = g_bx_rcnt = NULL; g_bx_ids = g_bx_rids = NULL; g_bx_sbuf = g_bx_rbuf = NULL; g_bx_np = 0;
+}
+
+static void bx_build(const Domain *d, int R) {
+    int nb = d->nb, M = d->M, me = d->rank, P = d->size;
+    unsigned char *sm = calloc((size_t)P * nb, 1), *rm = calloc((size_t)P * nb, 1);
+    for (int i = 0; i < nb; i++) {
+        if (d->owner[i] != me) continue;
+        int bx = i % M, by = i / M;
+        for (int y = by - R; y <= by + R; y++)
+            for (int x = bx - R; x <= bx + R; x++) {
+                if (x < 0 || y < 0 || x >= M || y >= M) continue;
+                int j = y * M + x, q = d->owner[j];
+                if (q < 0 || q == me) continue;
+                sm[(size_t)q * nb + i] = 1;     /* my block i goes to q */
+                rm[(size_t)q * nb + j] = 1;     /* q's block j comes to me */
+            }
+    }
+    bx_free();
+    for (int q = 0; q < P; q++) {
+        int ns = 0, nr = 0;
+        for (int i = 0; i < nb; i++) { ns += sm[(size_t)q * nb + i]; nr += rm[(size_t)q * nb + i]; }
+        if (!ns && !nr) continue;
+        int k = g_bx_np++;
+        g_bx_peer = realloc(g_bx_peer, g_bx_np * sizeof(int)); g_bx_cnt = realloc(g_bx_cnt, g_bx_np * sizeof(int));
+        g_bx_rcnt = realloc(g_bx_rcnt, g_bx_np * sizeof(int));
+        g_bx_ids = realloc(g_bx_ids, g_bx_np * sizeof(int *)); g_bx_rids = realloc(g_bx_rids, g_bx_np * sizeof(int *));
+        g_bx_sbuf = realloc(g_bx_sbuf, g_bx_np * sizeof(double *)); g_bx_rbuf = realloc(g_bx_rbuf, g_bx_np * sizeof(double *));
+        g_bx_peer[k] = q; g_bx_cnt[k] = ns; g_bx_rcnt[k] = nr;
+        g_bx_ids[k] = malloc((ns ? ns : 1) * sizeof(int)); g_bx_rids[k] = malloc((nr ? nr : 1) * sizeof(int));
+        ns = nr = 0;
+        for (int i = 0; i < nb; i++) {
+            if (sm[(size_t)q * nb + i]) g_bx_ids[k][ns++] = i;
+            if (rm[(size_t)q * nb + i]) g_bx_rids[k][nr++] = i;
+        }
+        g_bx_sbuf[k] = malloc((size_t)(ns ? ns : 1) * BX_W * sizeof(double));
+        g_bx_rbuf[k] = malloc((size_t)(nr ? nr : 1) * BX_W * sizeof(double));
+    }
+    free(sm); free(rm);
+}
+
+static void bound_exchange(const Domain *d, int substeps) {
+    int nb = d->nb;
+    if (g_bx_comm == MPI_COMM_NULL) MPI_Comm_dup(MPI_COMM_WORLD, &g_bx_comm);
+    if (!g_bx_owner) {
+        g_bx_owner = malloc((size_t)nb * sizeof(int));
+        memcpy(g_bx_owner, d->owner, (size_t)nb * sizeof(int));
+        bx_build(d, BX_R(substeps));
+    } else if (memcmp(g_bx_owner, d->owner, (size_t)nb * sizeof(int)) != 0) {
+        /* owners changed (same table on every rank): share the bounds once */
+        double *v = calloc((size_t)nb, sizeof(double));
+        for (int id = 0; id < nb; id++) if (g_bx_owner[id] == d->rank) v[id] = g_eb[id];
+        MPI_Allreduce(MPI_IN_PLACE, v, nb, MPI_DOUBLE, MPI_SUM, g_bx_comm);
+        for (int id = 0; id < nb; id++) if (d->owner[id] == d->rank) g_eb[id] = v[id];
+        free(v);
+        memcpy(g_bx_owner, d->owner, (size_t)nb * sizeof(int));
+        bx_build(d, BX_R(substeps));
+    }
+    MPI_Request *rq = malloc((size_t)(2 * g_bx_np + 1) * sizeof(MPI_Request));
+    int nr = 0;
+    for (int k = 0; k < g_bx_np; k++)
+        if (g_bx_rcnt[k] > 0) MPI_Irecv(g_bx_rbuf[k], g_bx_rcnt[k] * BX_W, MPI_DOUBLE, g_bx_peer[k], 86, g_bx_comm, &rq[nr++]);
+    for (int k = 0; k < g_bx_np; k++) {
+        if (g_bx_cnt[k] <= 0) continue;
+        double *s = g_bx_sbuf[k];
+        for (int q = 0; q < g_bx_cnt[k]; q++) {
+            int id = g_bx_ids[k][q];
+            memcpy(s + (size_t)q * BX_W, g_eb_tab + 1 + BT_W * (size_t)id, BT_W * sizeof(double));
+            s[(size_t)q * BX_W + BT_W] = g_eb[id];
+        }
+        MPI_Isend(s, g_bx_cnt[k] * BX_W, MPI_DOUBLE, g_bx_peer[k], 86, g_bx_comm, &rq[nr++]);
+        g_bx_msgs++;
+    }
+    MPI_Waitall(nr, rq, MPI_STATUSES_IGNORE);
+    free(rq);
+    for (int k = 0; k < g_bx_np; k++)
+        for (int q = 0; q < g_bx_rcnt[k]; q++) {
+            int id = g_bx_rids[k][q];
+            const double *r = g_bx_rbuf[k] + (size_t)q * BX_W;
+            memcpy(g_eb_tab + 1 + BT_W * (size_t)id, r, BT_W * sizeof(double));
+            g_eb[id] = r[BT_W];
+        }
+}
+
+/* Exchange the bound table and bounds with the neighbouring ranks (D-086;
+   was: an Allreduce of the whole table every step) and update the bounds of
+   this rank's blocks; M0 / Mmax from the per-block maxima. */
+static void bound_reduce_update(const Domain *d, double dt, int substeps, int heat, int step) {
+    bound_exchange(d, substeps);
+    bound_update(d, dt, substeps, heat, step);
 }
 
 /* Guard (--bound-limit): half the limit reached -> every FP32 block back to
@@ -1646,6 +1789,7 @@ int main(int argc, char **argv) {
             g_halo_compress = !strcmp(v, "fp32") ? HALO_FP32 : (!strcmp(v, "q16") ? HALO_Q16 : HALO_RAW);
         }
         else if (!strcmp(a, "--fused-collectives") && more) g_fused = atoi(argv[++i]) != 0;
+        else if (!strcmp(a, "--sync-every") && more) { g_sync_every = atoi(argv[++i]) > 1 ? atoi(argv[i]) : 1; g_sync_given = 1; }   /* D-085 */
         else if (!strcmp(a, "--learner") && more) {
             const char *v = argv[++i];
             g_learner = !strcmp(v, "ac") ? LEARNER_AC : (!strcmp(v, "model") ? LEARNER_MODEL : LEARNER_SELECT);
@@ -1690,7 +1834,7 @@ int main(int argc, char **argv) {
     const char *hn = getenv("SLHLB_HALO_NOSNAP");
     g_halo_nosnap = (hn && atoi(hn) == 1);
     { const char *ns = getenv("SLHLB_NOSWAP"); if (ns && atoi(ns) == 1) g_kswap = 0; }
-    { const char *se = getenv("SLHLB_SYNC_EVERY"); if (se && atoi(se) > 1) g_sync_every = atoi(se); }
+    { const char *se = getenv("SLHLB_SYNC_EVERY"); if (se && atoi(se) >= 1) { g_sync_every = atoi(se); g_sync_given = 1; } }
     const char *fz = getenv("SLHLB_FTZ");
     int ftz = !(fz && atoi(fz) == 0);
     g_ftz = ftz;
@@ -1843,14 +1987,14 @@ int main(int argc, char **argv) {
         series_f = fopen(sp, ref_out ? "wb" : "rb");
         if (!series_f) printf("SERIES file %s cannot be opened\n", sp);
     }
-    if (g_sync_every > 1 && (balancer != BALANCER_BASELINE || dom.lmax != 0 || g_bound || !g_fused)) {
-        if (rank == 0) printf("[!] SLHLB_SYNC_EVERY needs --balancer baseline, --max-level 0, no --bound; ignored\n");
+    if (g_sync_every > 1 && (balancer == BALANCER_HYBRID_AI || (g_approx_kind == APPROX_AUTO && !g_cfid_on) || !g_fused)) {
+        if (rank == 0 && g_sync_given) printf("[!] --sync-every is not supported with hybrid-ai, --approx-kind auto or unfused collectives; using 1\n");
         g_sync_every = 1;
     }
     if (rank == 0) printf("METRIC_SYNC_EVERY: %d\n", g_sync_every);
     for (int step = 0; step < num_steps; step++) {
         if (!g_fused || step == WARMUP_STEPS) MPI_Barrier(MPI_COMM_WORLD);   /* fused: only to align the timer */
-        /* D-084: on a static run the collectives below carry nothing; skip them between sync steps */
+        /* D-085: decisions, regrid and the table sync on sync steps only (every step during warm-up) */
         int sync_now = g_sync_every <= 1 || step < WARMUP_STEPS || step % g_sync_every == 0;
         if (step == WARMUP_STEPS) {
             wall_start = MPI_Wtime();
@@ -1991,6 +2135,7 @@ int main(int argc, char **argv) {
             b->amr_t = 0.0;                              /* coarse blocks skip the indicator */
             if (b->approx && b->approx_kind != APPROX_FP32) { b->bound_m_ok = 0; continue; }
             if (dom.lmax == 0 && b->level == 0 && !g_bound) continue;   /* uniform grid: nothing to decide (D-078) */
+            if (!sync_now && !g_bound) continue;         /* regrid on sync steps only (D-085) */
             double ta = MPI_Wtime();                     /* indicator time per block (D-063) */
             double ind, mabs = 0.0;
             if (g_bound) {                               /* max |field| in the same pass (D-065) */
@@ -2000,6 +2145,7 @@ int main(int argc, char **argv) {
             } else ind = solver_indicator(&dom, b);
             b->amr_t = MPI_Wtime() - ta;
             b->amr_ema = b->amr_ema > 0.0 ? 0.5 * b->amr_ema + 0.5 * b->amr_t : b->amr_t;
+            if (!sync_now) continue;                     /* bound runs: max |u| every step, regrid on sync steps */
             int old_n = b->n;
             if (ind > thr && b->level < dom.lmax) { b->level++; refined_ids[nref++] = b->id; }
             else if (ind < thr / 8.0 && b->level > 0) b->level--;
@@ -2033,7 +2179,8 @@ int main(int argc, char **argv) {
                 ps.demotions++;
                 continue;
             }
-            if (err_budget > 0.0 && g_ablation != ABL_NOGUARD && b->err_acc > cap) {
+            if (err_budget > 0.0 && g_ablation != ABL_NOGUARD && b->err_acc > cap
+                && (sync_now || b->approx_kind != APPROX_COARSE)) {      /* size changes wait for a sync step (D-085) */
                 b->approx = 0; b->err_measured = 0;                      /* budget spent for now */
                 block_apply_resolution(&dom, b);
                 b->cost_ema /= approx_ratio(b->approx_kind);             /* until re-measured */
@@ -2048,6 +2195,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
                 Block *b = &blocks[i];
                 if (!b->active || !b->approx || !b->err_measured || b->err_last <= err_limit) continue;
+                if (!sync_now && b->approx_kind == APPROX_COARSE) continue;   /* size change waits (D-085) */
                 b->approx_ban_until = step + APPROX_BAN_STEPS;
                 if (g_approx_kind == APPROX_AUTO && b->approx_kind == APPROX_COARSE) {   /* D-063 */
                     demote_to_fp32(&dom, b);
@@ -2065,7 +2213,6 @@ int main(int argc, char **argv) {
         cycle_mark = now;
 
         /* --- error bound bookkeeping (D-065): one Allreduce of the block table */
-        int bt_reduce = (balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_plan_legacy;
         if (g_bound) {
             size_t tl = 1 + BT_W * (size_t)dom.nb;
             memset(g_eb_tab, 0, tl * sizeof(double));
@@ -2086,9 +2233,9 @@ int main(int argc, char **argv) {
             for (int q = 0; q < nref; q++) g_eb_tab[1 + BT_W * (size_t)refined_ids[q] + 2] = 1.0;
             g_eb_tab[0] = 0.0;                    /* every entry has one owner: SUM = MAX */
             /* with SL-HLB the table rides on the block-table Allreduce below */
-            if (!bt_reduce) bound_reduce_update(&dom, dt, substeps, workload == WORKLOAD_HEAT, step, NULL, 0);
+            bound_reduce_update(&dom, dt, substeps, workload == WORKLOAD_HEAT, step);   /* neighbours only (D-086) */
         }
-        if (g_bound && !bt_reduce) bound_guard(&dom, blocks, step);
+        if (g_bound) bound_guard(&dom, blocks, step);
 
         tm_mark(TM_GATHER);
         /* --- measured per-rank load */
@@ -2162,15 +2309,17 @@ int main(int argc, char **argv) {
         for (int r = 0; r < size; r++) g_load_var[r] = info[r].load_var;   /* measured timing noise (D-053) */
 
         /* Approximate blocks return to full resolution once the rank is no longer hot. */
-        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_cfid_on && pressures[rank] < avg_p * 0.9)
+        if (sync_now && (balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_cfid_on && pressures[rank] < avg_p * 0.9)
             for (int i = 0; i < MAX_LOCAL_BLOCKS; i++)
                 if (blocks[i].active && blocks[i].approx) { blocks[i].approx = 0; blocks[i].err_measured = 0; block_apply_resolution(&dom, &blocks[i]); }
 
         tm_mark(TM_CONTROL);
         /* --- feedback loop, real carbon trace, measured energy */
         double ci = carbon_at(&trace, trace_offset + step);
-        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && step > 0) tune_alpha(&ps, cycle_t - ps.t_prev);
-        ps.t_prev = cycle_t;
+        if (sync_now) {                     /* cycle_t is rank 0's only on sync steps (D-085) */
+            if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && step > 0) tune_alpha(&ps, cycle_t - ps.t_prev);
+            ps.t_prev = cycle_t;
+        }
         apply_carbon_policy(&ps, &trace, ci, balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI);
         if (step >= WARMUP_STEPS) { ps.budget_factor_sum += ps.budget_factor; ps.budget_factor_n++; ps.band_steps[ps.carbon_band] += 1.0; }
         g_budget_now = (err_budget > 0.0 && g_ablation != ABL_NOGUARD) ? err_budget * ps.budget_factor : 0.0;
@@ -2214,13 +2363,13 @@ int main(int argc, char **argv) {
             double pmax = 0.0, th = IMBALANCE_THRESH;
             for (int r = 0; r < size; r++) if (pressures[r] > pmax) pmax = pressures[r];
             if (size >= HIGH_RANK_THRESH) th = IMBALANCE_THRESH / log2((double)size + 1.0);
-            imb_streak = (avg_p > 0.0 && pmax > avg_p * (1.0 + th)) ? imb_streak + 1 : 0;
+            if (sync_now) imb_streak = (avg_p > 0.0 && pmax > avg_p * (1.0 + th)) ? imb_streak + 1 : 0;   /* counts sync cycles */
         }
         int persist_ok = (hysteresis <= 1) || (imb_streak >= hysteresis);
 
         tm_mark(TM_DECIDE);
         /* --- block table for the plan valuation (D-061): one Allreduce */
-        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_plan_legacy) {
+        if ((balancer == BALANCER_PROPOSED || balancer == BALANCER_HYBRID_AI) && !g_plan_legacy && sync_now) {
             memset(bt, 0, (size_t)2 * dom.nb * sizeof(double));
             for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
                 const Block *b = &blocks[i];
@@ -2229,14 +2378,7 @@ int main(int argc, char **argv) {
                 bt[b->id] = (b->locked_until > step) ? -c : c;
                 bt[dom.nb + b->id] = b->n;
             }
-            if (g_bound) {                                /* + the bound table (D-065) */
-                size_t tl = 1 + BT_W * (size_t)dom.nb;
-                memcpy(bt + 2 * dom.nb, g_eb_tab, tl * sizeof(double));
-                MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb + (int)tl, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                bound_reduce_update(&dom, dt, substeps, workload == WORKLOAD_HEAT, step, bt + 2 * dom.nb, 1);
-                bound_guard(&dom, blocks, step);
-            } else
-                MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, bt, 2 * dom.nb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);   /* bound: D-086 */
             for (int id = 0; id < dom.nb; id++) { g_bt_cost[id] = bt[id]; g_bt_n[id] = (int)bt[dom.nb + id]; }
         }
 
@@ -2259,7 +2401,9 @@ int main(int argc, char **argv) {
                 default:            bal_eff = BALANCER_PROPOSED; break;
             }
         }
-        if (balancer == BALANCER_ZOLTAN && zctx) {
+        if (!sync_now) {
+            /* decisions only on sync steps (D-085) */
+        } else if (balancer == BALANCER_ZOLTAN && zctx) {
             if (step % zoltan_interval == 0 && !persist_ok && imb_streak > 0) ps.deferred++;
             if (step % zoltan_interval == 0 && persist_ok) {
                 int cnt = 0;
@@ -2488,6 +2632,7 @@ int main(int argc, char **argv) {
 
     double wall_time = MPI_Wtime() - wall_start;
     tm_mark(TM_LOOP);
+    if (g_bound) bound_finalize();                 /* D-086, all ranks, untimed */
     if (denorm_sample) {                           /* one line per block (D-068 diagnosis) */
         for (int i = 0; i < MAX_LOCAL_BLOCKS; i++) {
             const Block *b = &blocks[i];
@@ -2790,12 +2935,12 @@ int main(int argc, char **argv) {
         if (!strcmp(ref_status, "ok") && fin_rmax > 0.0) printf("METRIC_SHADOW_LINF_REL: %.6e\n", shadow_dmax_g / fin_rmax);
         printf("METRIC_PERTURB: %d %.3e %s\n", g_perturb_step, g_perturb_delta, g_perturb_uniform ? "uniform" : "random");
         if (g_bound) {
-            double bmax = 0.0;
-            for (int id = 0; id < dom.nb; id++) if (g_eb[id] > bmax) bmax = g_eb[id];
+            double bmax = g_bound_now;                    /* global, from the last reduction (D-086) */
             int valid = (workload != WORKLOAD_NAVIER) && !g_bound_coarse && !g_bound_rmax_bad;
             printf("METRIC_BOUND_VALID: %d\n", valid);
             printf("METRIC_BOUND_ABS: %.6e\n", bmax);
             printf("METRIC_BOUND_M0: %.6e\n", g_bound_M0);
+            printf("METRIC_BOUND_EXCHANGE: neighbours %d messages %ld (rank 0, D-086)\n", g_bx_np, g_bx_msgs);
             printf("METRIC_BOUND_MMAX: %.6e\n", g_bound_Mmax);
             printf("METRIC_BOUND_LIMIT: %.3e\n", g_bound_limit);
             printf("METRIC_BOUND_TRIPPED_STEP: %d\n", g_bound_tripped);

@@ -33,6 +33,17 @@ All tested in WSL:
   * E-cores still do not pay at 48 blocks per rank;
   * the speed-ups hold over long runs;
   * the paper is still 8 pages.
+* Charm++ baseline (D-082), communication-aware balancers (D-083). The
+  16-per-node gap traced to per-step collectives (D-084).
+* Decisions every 8 steps (D-085). Bound by neighbour exchange, with one
+  final reduction for plain bound runs (D-086). Both are bit-identical
+  in WSL.
+* Everything re-run on the D-086 binary and data swapped; the old data is
+  in `paper/data/pre_d085/` (D-087). Paper text revised; 9 pages.
+* Mistakes found and fixed along the way:
+  * the first re-run reused old references (fixed by
+    `fresh_results_dir`);
+  * the Charm++ campaign forced K = 1 (fixed in `charm_campaign.sh`).
 
 **Not done:**
 * Venue.

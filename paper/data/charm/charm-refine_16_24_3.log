@@ -7,9 +7,9 @@ Charm++> Running on 3 hosts (1 sockets x 16 cores x 1 PUs = 24-way SMP)
 Charm++> cpu topology info is gathered in 0.002 seconds.
 [0] TreeLB in LEGACY MODE support
 [0] TreeLB: Using PE_Root tree with: RefineA 
-METRIC_WALL_TIME: 1.826279
+METRIC_WALL_TIME: 1.828012
 METRIC_CELL_UPDATES: 5662310400
-METRIC_THROUGHPUT: 3.100463e+09 cells/sec
+METRIC_THROUGHPUT: 3.097524e+09 cells/sec
 METRIC_PRECISION: fp64
 METRIC_RANKS: 48
 METRIC_BOXES: 576

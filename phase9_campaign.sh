@@ -46,8 +46,11 @@ STEPS=${4:-300}
 [ "$EXPS" = all ] && EXPS="x4,val,x3,x3b,x2,x1"
 SEEDS=(1001 1002 1003 1004 1005 1006 1007 1008)
 OUT="$SCRIPT_DIR/results/phase9_$REGIME"
-mkdir -p "$OUT"
+fresh_results_dir "$OUT"   # D-085: new binary -> fresh folder
 if [ ! -x scripts/slhlb_sim ]; then echo "[!] scripts/slhlb_sim missing: deploy the package first"; exit 1; fi
+if ! grep -aq -- "--sync-every" scripts/slhlb_sim || ! grep -aq METRIC_BOUND_EXCHANGE scripts/slhlb_sim; then
+    echo "[!] scripts/slhlb_sim predates D-086 (decisions every step or bound table reduced): deploy and rebuild (make -B) first"; exit 1
+fi
 if ! grep -aq advdiff scripts/slhlb_sim; then
     echo "[!] scripts/slhlb_sim predates D-072 (no advdiff): rebuild with make"; exit 1
 fi
