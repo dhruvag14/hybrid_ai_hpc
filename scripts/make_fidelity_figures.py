@@ -88,7 +88,7 @@ def mac(name, value):
 
 SETTINGS = [(reg, wl, ppr) for reg in ("fast", "slow") for wl in ("heat", "navier") for ppr in (8, 16)]
 SET_LABEL = {("fast", "heat", 8): "H8", ("fast", "heat", 16): "H16", ("fast", "navier", 8): "N8", ("fast", "navier", 16): "N16"}
-VARIANTS = [("diffusion", "Diffusion"), ("slhlb-mig", "SL-HLB migration"), ("fp32", "FP32 blocks"),
+VARIANTS = [("diffusion", "Diffusion"), ("slhlb-mig", "Migration engine"), ("fp32", "FP32 blocks"),
             ("fp32-speed", "+ speed placement"), ("full", "+ q16 halos (full)"), ("full-elastic", "full, carbon-elastic")]
 
 # ------------------------------------------------------------------ E1

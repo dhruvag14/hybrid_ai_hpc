@@ -518,6 +518,36 @@ SL-HLB-RL collapsed to "no action" (0 wins, 12 losses).
 **WSL:** SL-HLB / best single strategy 0.90–1.01 (3 seeds, 6/12 ranks, both
 workloads); experience accumulates across runs; trainer counts updates.
 
+### D-088 · 2026-11-10 · Paper to IEEE conventions (author review)
+The authors asked for six changes; the venue is still open, so the paper
+follows the general IEEE conference format (IEEEtran `conference`):
+1. **Index Terms in alphabetical order.**
+2. **References numbered in order of first citation.** The
+   `thebibliography` items are reordered by first `\cite` in the source; all
+   30 are cited. Checked in the PDF: first appearances run 1 … 30.
+3. **Acronyms in full at first use**, in the abstract and again in the body:
+   * RAPL (Running Average Power Limit), ECMWF (European Centre for
+     Medium-Range Weather Forecasts), IFS (Integrated Forecasting System);
+   * FP32 / FP64 (single / double precision), E-/P-cores, AMR;
+   * PDE, MPI, FTCS, RMS, TCP, L3, PE (processing element), UK;
+   * q16 (named where it is defined), Gcell/s.
+   * The table row "SL-HLB migration", undefined in the paper, is now
+     "Migration engine".
+4. **"What Did Not Work" removed**, with its denormal figure and every
+   pointer to it (abstract, introduction, System, main comparison,
+   overheads, conclusion).
+   * Kept inline, where they explain a result: flush-to-zero with its reason
+     (E-core kernels up to 4.5× slower with gradual underflow), and why
+     migration gains vanish with E-cores (kernel time per cell depends on how
+     many ranks of a node compute at once).
+5. **New Future Work section** before the Conclusion: a cheaper bound (data
+   on the halos), a tighter bound across refinements, compression inside the
+   tolerance controller, non-monotone schemes, bandwidth-aware cost models,
+   and a wider evaluation.
+6. **Acknowledgment heading kept, text left blank** for the authors.
+
+Builds at 9 pages, no warnings.
+
 ### D-087 · 2026-11-05 · All campaigns re-run on the D-086 binary; paper data swapped
 **Archives**, run one after another from 09:13 to 15:43 (checked from the file
 times; no campaign overlapped another):
